@@ -16,6 +16,12 @@ PathMask 是一个 Android GKI/arm64 内核模块演示项目。它可以把指�
 
 如果你坚持要用在这种场景，**封号、封机一切后果自负**。
 
+## 为 YAAP OnePlus SM8650 构建
+
+推送到 `YAAP` 分支会触发 **Build PathMask for YAAP**，默认跟随最新的 YAAP 内核 release。工作流进入仓库默认分支后，也可在 Actions 中手动运行，填写 `yaap_tag` 来选择与设备内核对应的 release。
+
+从该次运行的 **Artifacts** 下载 `yaap-<内核版本>_pathmask-ksu.zip`，可直接在 KernelSU 管理器中安装。包内含 `pathmask.ko`、`procguard.ko` 和 WebUI。YAAP 包的初始目标路径和应用黑名单为空，可在 WebUI 中配置。
+
 ## 我应该下载哪个文件
 
 去 GitHub Release 下载和你设备 KMI 对应的模块包：

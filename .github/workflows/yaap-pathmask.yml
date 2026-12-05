@@ -1,0 +1,80 @@
+name: Build PathMask for YAAP
+
+on:
+  push:
+    branches: [YAAP]
+  workflow_dispatch:
+    inputs:
+      yaap_tag:
+        description: YAAP kernel release tag (leave empty for the latest release)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download YAAP build context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          YAAP_TAG: ${{ inputs.yaap_tag }}
+          YAAP_REPO: AkiHaza/android_kernel_oneplus_sm8650
+        run: |
+          tag="${YAAP_TAG:-$(gh release view --repo "$YAAP_REPO" --json tagName --jq .tagName)}"
+          echo "Using YAAP release $tag"
+          gh release download --repo "$YAAP_REPO" --dir "$RUNNER_TEMP" \
+            --pattern manifest.json --pattern yaap-kernel-context.tar.gz -- "$tag"
+
+      - name: Restore kernel sources, toolchain and module dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison flex libelf-dev libssl-dev pahole
+          cd "$RUNNER_TEMP"
+          checkout_commit() {
+            git init -q "$1"
+            git -C "$1" fetch --quiet --depth=1 "https://github.com/$2.git" "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+          }
+          checkout_commit sm8650 "$(jq -er .kernel.repo manifest.json)" "$(jq -er .kernel.commit manifest.json)"
+          checkout_commit sm8650-modules "$(jq -er .modules.repo manifest.json)" "$(jq -er .modules.commit manifest.json)"
+          tar -xzf yaap-kernel-context.tar.gz
+          mkdir clang
+          curl -fsSL --retry 3 "$(jq -er .toolchain.url manifest.json)" | tar -xz -C clang
+          clang=$(find "$RUNNER_TEMP/clang" -path '*/bin/clang' -print -quit)
+          dirname "${clang:?YAAP toolchain is missing bin/clang}" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE/kernel"
+          revision=$(awk '$1 == "KallRecon" {print $2}' deps.lst)
+          checkout_commit deps/KallRecon Dere3046/KallRecon "$revision"
+
+      - name: Build and package PathMask
+        env:
+          NO_UPDATE_JSON: '1'
+          TARGET_PATHS: ''
+          DENY_PACKAGES: ''
+        run: |
+          manifest="$RUNNER_TEMP/manifest.json"
+          kernel_release=$(jq -er .kernel.release "$manifest")
+          branch=$(jq -er .kbuild.BRANCH "$manifest")
+          generation=$(jq -er .kbuild.KMI_GENERATION "$manifest")
+          make -j"$(nproc)" -C "$RUNNER_TEMP/sm8650" O="$RUNNER_TEMP/yaap-out" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 BRANCH="$branch" KMI_GENERATION="$generation" \
+            M="$GITHUB_WORKSPACE/kernel" modules
+          llvm-strip --strip-debug kernel/pathmask.ko kernel/procguard.ko
+          sh tools/package_ksu.sh kernel/pathmask.ko "out/yaap-${kernel_release}_pathmask-ksu.zip"
+
+      - name: Upload installable KernelSU zip
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/yaap-*_pathmask-ksu.zip
+          archive: false
+          if-no-files-found: error
