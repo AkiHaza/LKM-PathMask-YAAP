@@ -23,6 +23,8 @@ jobs:
         run: sh tools/tests/test-build-tools.sh
       - name: Test per-app rule compiler
         run: sh tools/tests/test-app-profiles.sh
+      - name: Test ClockGuard sysfs-hide service lifecycle
+        run: sh tools/tests/test-clockguard-hide.sh
       - name: Test PowerShell packaging and bundled defaults
         shell: pwsh
         run: ./tools/tests/test-packaging.ps1
@@ -137,6 +139,7 @@ jobs:
           mkdir -p release-upload
           find release-assets -type f -name '*_pathmask.ko' -exec cp {} release-upload/ \;
           find release-assets -type f -name '*_procguard.ko' -exec cp {} release-upload/ \;
+          find release-assets -type f -name '*_clockguard.ko' -exec cp {} release-upload/ \;
 
           found_ko=0
           for ko in release-upload/*_pathmask.ko; do

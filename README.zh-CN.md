@@ -2,8 +2,13 @@
 
 PathMask 是一个 Android GKI/arm64 内核模块演示项目。它可以把指定路径在指定 App 面前伪装成“不存在”。请只在你自己的设备或你有明确授权的设备上测试。
 
-当前版本：**v2.8.3**（versionCode **59**）。本版更新 KallRecon；当默认扫描窗口
-找不到符号偏移表时扩大窗口重试，针对 Xiaomi 13 Pro 自编译 5.15 内核的加载问题。
+当前版本：**v2.9.5**（versionCode **65**）。本版为热修复版本，修复 2.9.4 无限重启的
+根因（#40）：ClockGuard 的 `cg_sleeper` 内核线程此前永久处于 `TASK_UNINTERRUPTIBLE`
+（D 态），在启用 `hung_task_panic=1` 或 `llkd` / OEM D 态看门狗的设备上会于开机
+约 1–2 分钟后触发内核 panic 并反复重启。现改为 `TASK_IDLE` 休眠；命中的跨进程
+按线程时钟读取改为虚拟化返回而不再泄漏 `-EINVAL`；PathMask 仅在注册/注销
+notifier 两个符号同时解析成功时才注册，`getdents_exit` 与 `sys_openat2_entry`
+改用原子安全的 raw 用户拷贝；`service.sh` 在加载伴随模块前先评估开机失败保护。
 完整说明见[更新日志](update/changelog.md)。
 
 ## ⚠️ 重要提示
@@ -85,9 +90,14 @@ KernelSU 管理器里进入 PathMask 的 WebUI。
 | 黑名单 | 搜索应用，进入详情编辑各自的路径并保存草稿。应用黑名单模式后，再在列表点「应用到模块」确认草稿。没有启用的应用路径时，不使用旧版共享路径。 |
 | 白名单 | 先编辑共享路径，再使用下方应用开关。打开表示**手动加入白名单**，不会进入详情；运行中的共享路径豁免状态另行显示。 |
 
-两个应用列表都可按应用名称、包名或 UID 搜索。「设置」里提供语言、防护、诊断、日志、报告及旧版规则入口。
+两个应用列表都可按应用名称、包名或 UID 搜索。「设置」里提供语言、防护、诊断、日志、报告等入口。旧版「共享路径 + 统一黑名单应用」编辑器已彻底移除。
 
-升级不自动转换旧规则，也不会自动切换运行方式。主动应用模式后，只加载该模式的规则；旧文件和其他模式的配置仍保留。全局和白名单共用同一份路径配置。
+**升级与迁移规则：**
+
+- **全新安装**：默认进入黑名单模式（`rule_mode=deny`）和空应用列表；全局、白名单、黑名单三套配置完全独立，按需在「配置」页分别编辑。
+- **从 v2.8.3 升级（原为全局 / 白名单模式）**：不做逐应用迁移，直接将原 `target_path.conf` / `hide_dirents.conf` 拷贝到对应模式的独立配置文件（`global_*` 或 `allow_*`）并写入 `rule_mode.conf`，不影响另外两种模式。
+- **从 v2.8.3 升级（原为黑名单模式）**：首次开机会自动将旧版黑名单（`deny_packages.conf` 及可唯一解析到普通应用的 `deny_uids.conf`）× `target_path.conf` 中当前存在的固定路径迁移为逐应用 `app_profiles.conf`（目录过滤沿用 `hide_dirents.conf`），并在 WebUI 主页展示一次性迁移提示。含 `???`、`*` 等通配的动态路径（如 Scene 的随机 `/dev/<hash>`）、当前不存在的路径、未安装应用和无法解析的 UID 会跳过并列出；若展开后超过内核 256 条活跃路径上限，按配置顺序先启用满 256 条，超出的应用以停用状态保留在 `app_profiles.conf` 中供后续调整。旧文件保留在磁盘上不删除，但不再被模块和 WebUI 读取。
+- **三模式完全解耦**：全局（`global_target_path.conf` / `global_hide_dirents.conf`）、白名单（`allow_target_path.conf` / `allow_hide_dirents.conf` / `allow_*.conf`）、黑名单（`app_profiles.conf`）互不共享、互不覆盖，切换模式不再跨模式搬运路径。
 
 别人问你“为什么模块未加载”时，让他点：
 
@@ -107,23 +117,9 @@ KernelSU 管理器里进入 PathMask 的 WebUI。
 
 ## 默认隐藏什么
 
-默认隐藏路径：
+新版本全新安装**不再预置任何默认隐藏路径或默认应用**，默认进入黑名单模式且三种模式初始均为空列表，由用户在 WebUI「配置」页按需添加。
 
-```text
-/dev/cpuset/scene-daemon
-/dev/scene
-/system_ext/app/SoterService
-```
-
-默认只对这几个包隐藏：
-
-```text
-com.chunqiunativecheck
-com.eltavine.duckdetector
-luna.safe.luna
-```
-
-这是未应用新版模式时保留的旧版默认配置。应用新版黑名单模式后，仅使用用户明确保存并应用的逐应用路径，不会把这些默认路径复制给应用。
+从 v2.8.3 升级的设备会保留并自动迁移你此前配置的规则（见上文升级与迁移规则）。
 
 ## 保存和热重载有什么区别
 

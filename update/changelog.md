@@ -1,3 +1,191 @@
+# PathMask 2.9.5
+
+## 简体中文
+
+- **修复 `cg_sleeper` 永久 D 态引发的开机后无限重启（#40）**：`clockguard` 的 `cg_sleeper` 内核线程此前通过 `wait_event()` 永久处于 `TASK_UNINTERRUPTIBLE`（D 态）。全系列 GKI 内核（5.10–6.18）均开启 `CONFIG_DETECT_HUNG_TASK`，在启用 `hung_task_panic=1`、`llkd` 或 OEM D 态看门狗的设备上，开机加载模块约 1–2 分钟后必触发 `hung_task` 内核 panic 并反复重启；且因崩溃发生在 `boot_completed` 之后，KernelSU 的防卡米安全模式不会介入。现改为 `wait_event_idle()`（`TASK_IDLE`）：`khungtaskd` 与 `llkd` 均显式跳过该状态，不计入 load average，`kthread_stop()` 唤醒退出不受影响。
+- **跨进程按线程时钟读取改为虚拟化返回**：freeze 模式下，命中目标的跨进程**按线程** CPU 时钟读取会在入口重定向到 `cg_sleeper` 的永不前进的进程时钟（与 `timer_create()` / `clock_nanosleep()` 已有的 `cg_sleeper_clock()` 虚拟化一致）；原生 `pid_for_clock()` 因 `same_thread_group` 限制对跨进程按线程读取返回 `-EINVAL`，此前该错误会直接穿透给调用方。按进程时钟读取保持原生路径（组长正常采样，非组长保留结构性的 `-EINVAL`）。
+- **PathMask module notifier 注册与卸载加固**：仅在 `register_module_notifier` 与 `unregister_module_notifier` 两个符号同时解析成功时才注册 notifier，避免半解析导致卸载或初始化回滚时在 `module_notify_list` 留下悬空指针（UAF）；卸载路径的 `WARN_ON` 改为记录日志并清理状态的辅助函数，失败不再能在 `panic_on_warn` 内核上直接 panic。
+- **原子上下文用户拷贝加固**：`getdents_exit()` 与 `sys_openat2_entry()` 在 kretprobe 原子上下文中改用 `access_ok` + `pagefault_disable()` + `raw_copy_from_user/to_user()`（与 `clockguard.c` 一致）；`clockguard_hide_sysfs=1` 默认开启后所有 App 的 `/sys/module` 列表都会经过 `getdents_exit()`，开启 `CONFIG_DEBUG_ATOMIC_SLEEP` 的内核不再报告 `sleeping function called from invalid context`。
+- **`service.sh` 失败保护前置**：开机 fail guard 现在在加载伴随模块（`clockguard.ko` / `procguard.ko`）**之前**评估，且伴随模块的加载失败同样计入连续失败计数——某个伴随模块每个开机都失败时会最终停止加载，而不是每次开机无限重试；WebUI 热重载（`PATHMASK_RESET_FAIL_GUARD=1`）仍是恢复途径。
+- **QEMU 冒烟回归断言**：`tools/qemu-smoke/init` 新增断言，通过 `/proc/*/comm` 找到 `cg_sleeper` 并确认 `/proc/<pid>/status` 显示 `I (idle)` 而非 `D`，未来回归到普通 `wait_event()` 会立即导致测试失败。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.5 / versionCode 65。
+
+### 验证与升级
+
+- 本版已通过全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的 DDK 编译（0 warning / 0 error）、本地 Shell 回归测试（打包工具、逐应用规则、`test-clockguard-hide.sh` 10/10、fail-guard 场景 12/12），以及 QEMU 冒烟测试：7 个 GKI KMI 与一加 13 实机 boot 镜像（`boot_a.img`，`6.6.127-android15` GKI，LZ4 解压后）均 **411 项通过 / 0 失败**（`android12-5.10` 为 404/0，含 7 项既有 skip）。
+- 尚未在真机刷入确认；建议更新后重启并观察开机 2 分钟以上是否稳定（若 2.9.4 在你的设备上复现无限重启，本版已根除该原因）。内核模块（`pathmask.ko` 与 `clockguard.ko`）均有改动，请完整更新模块并重启。与 2.9.4 配置兼容，无需迁移。
+
+## English
+
+- **Fix infinite reboot loop caused by `cg_sleeper` staying in D state (#40)**: ClockGuard's `cg_sleeper` kthread previously slept in `TASK_UNINTERRUPTIBLE` (D state) via `wait_event()`. All GKI kernels (5.10–6.18) ship with `CONFIG_DETECT_HUNG_TASK=y`; on devices with `hung_task_panic=1`, `llkd`, or an OEM D-state watchdog enabled, loading the module panicked with `hung_task` roughly 1–2 minutes after boot and reboot-looped — and because the crash happens after `boot_completed`, KernelSU's safe mode never engages. It now parks via `wait_event_idle()` (`TASK_IDLE`): both `khungtaskd` and `llkd` explicitly skip that state, it is excluded from load average, and `kthread_stop()` still wakes it for exit.
+- **Virtualize matched cross-process per-thread clock reads**: in freeze mode, cross-process *per-thread* CPU clock reads from matched targets are redirected at entry to the sleeper kthread's never-advancing process clock (the same `cg_sleeper_clock()` virtualization `timer_create()` / `clock_nanosleep()` already use). Native `pid_for_clock()` rejects cross-process per-thread reads with `-EINVAL` (same_thread_group requirement) and the error used to pass straight through to the caller. Process-clock reads keep the native path: leaders sample fine and non-leaders keep their structural `-EINVAL`.
+- **Harden PathMask module notifier registration and teardown**: the notifier is registered only when both `register_module_notifier` and `unregister_module_notifier` resolve — a half-resolved pair would leave a dangling entry on `module_notify_list` after rmmod or an init rollback. The `WARN_ON()` unregister calls are replaced with a helper that logs and clears state, so a failure can no longer panic `panic_on_warn` kernels during rollback or rmmod.
+- **Atomic-context user copies hardened**: `getdents_exit()` and `sys_openat2_entry()` now use `access_ok()` + `pagefault_disable()` + `raw_copy_from/to_user()` inside kretprobe atomic context, matching `clockguard.c`. With `clockguard_hide_sysfs=1` routing all app `/sys/module` listings through `getdents_exit()`, `CONFIG_DEBUG_ATOMIC_SLEEP` kernels no longer report `sleeping function called from invalid context`.
+- **`service.sh` fail guard evaluated earlier**: the boot fail guard is now evaluated *before* any companion insmod (`clockguard.ko` / `procguard.ko`), and companion load failures feed the same consecutive-failure counter — a companion that fails on every boot eventually stops being loaded instead of being retried forever. WebUI hot reload (`PATHMASK_RESET_FAIL_GUARD=1`) remains the recovery path.
+- **QEMU smoke regression assertion**: `tools/qemu-smoke/init` now locates `cg_sleeper` via `/proc/*/comm` and asserts `/proc/<pid>/status` reports `I (idle)` rather than `D`, so any future regression back to plain `wait_event()` fails the suite immediately.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.5 / versionCode 65.
+
+### Validation and upgrading
+
+- Passed DDK builds for all 8 KMIs (`android12-5.10` through `android17-6.18`) with 0 warnings / 0 errors, local shell regression suites (packaging tools, per-app profiles, `test-clockguard-hide.sh` 10/10, fail-guard scenarios 12/12), and QEMU smoke tests: 7 GKI KMIs plus a OnePlus 13 stock boot image (`boot_a.img`, `6.6.127-android15` GKI, LZ4-decompressed) all pass **411/0** (`android12-5.10`: 404/0 with 7 pre-existing skips).
+- Not yet confirmed on a physical device; after updating, reboot and watch for stability beyond the first 2 minutes (if 2.9.4 reboot-looped on your device, this release removes the root cause). Both `pathmask.ko` and `clockguard.ko` changed, so flash the full module zip and reboot. Configurations from 2.9.4 require no migration.
+
+# PathMask 2.9.4
+
+## 简体中文
+
+- **修复逐应用黑名单开机只加载部分规则的竞态（#38）**：此前 `service.sh` 在 `rule_mode=deny` 开机等待期间只要 `APP_PROFILE_COUNT > 0` 就会立即跳出循环并提交规则；当 `/storage/emulated/0`（FUSE）在 `pm_compile_app_profiles` 扫描中途才完成挂载，或配置中同时存在早/晚就绪路径时，前半段或晚挂载规则会被静默丢弃。现在 `app-profiles.sh` 在 `check_mode=2` 中统计缺失字面量路径、未满足的 `any:<group>:` 分组以及单次扫描内的通配符命中/未命中分裂（`APP_PROFILE_MISSING_COUNT`），`service.sh` 会等到全部目标就绪或 `WAIT_DEADLINE` 超时后再加载（超时临界点发生中途挂载时追加一次重编译兜底），同时在 `boot_state` 中记录 `waiting-packages` / `waiting-targets`、`skipped-targets-missing` 与 `profile_missing=`，WebUI 主页同步展示中英文告警。
+- **ClockGuard 防检测加固与 sysfs 默认隐藏（#37）**：针对普通 App 检测视角加固跨进程 CPU 时钟路径，排除 App / isolated / 同 UID 自造目标，新增跨进程线程 `timer` 与 `clock_nanosleep` 虚拟化，保护活目标槽位不被 LRU 淘汰，收敛 block/syscall 错误码并移除跨时钟数值钳位；默认通过独立的 PathMask `app_hide_path` 规则向应用隐藏 `/sys/module/clockguard` 与 `/sys/module/pathmask`（含 module notifier 自动清理与降级显式报告）。
+- **ClockGuard 命中诊断日志与新装默认值更新（#37）**：新增默认关闭的 `hit_log` / `hit_log_seq`（匹配/未匹配独立限频）；新安装默认 `deny_mode` 调整为 `einval`，默认 `target_comms` 扩展增加 `sui,daemon,busybox`（既有设备的持久化配置不会被自动覆盖）。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.4 / versionCode 64。
+
+### 验证与升级
+
+- 本版已通过本地与 CI 全量测试：Shell 打包与依赖检查、`test-clockguard-hide.sh`、逐应用规则回归测试（含 6 项开机等待与中途挂载竞态用例）、PowerShell 打包测试（15/15）、WebUI 无头冒烟测试（69/69）与 i18n 翻译覆盖（834 条）；CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 已在 OnePlus 13（`android15-6.6`，KernelSU）真机刷入并重启验证：开机解锁后 4/4 条 `/storage/emulated/0/...` 逐应用规则全部提交生效（4 个目标 UID 均返回 `ENOENT`，对照 UID 正常可见），`clockguard`（`posix_cpu` 7 hooks）与 `app_hide_path`（`/sys/module/clockguard,/sys/module/pathmask`）均正常生效且 `missed=0`。
+- 内核模块（`pathmask.ko` 与 `clockguard.ko`）均有改动，请完整更新模块并重启。与 2.9.3 配置兼容，无需迁移。
+
+## English
+
+- **Fix boot-time race dropping part of per-app blacklist rules (#38)**: previously `service.sh` broke out of the boot wait loop in `rule_mode=deny` as soon as `APP_PROFILE_COUNT > 0`. When `/storage/emulated/0` (FUSE) finished mounting mid-pass during `pm_compile_app_profiles`, or when early and late paths were mixed in `app_profiles.conf`, earlier or late-mounted rules were silently omitted. `app-profiles.sh` now tracks missing literal paths, unsatisfied `any:<group>:` groups, and mid-pass wildcard hit/miss splits in `APP_PROFILE_MISSING_COUNT`; `service.sh` keeps waiting until all targets resolve or `WAIT_DEADLINE` expires (with a final recompile pass on deadline-edge partial compiles), writes `waiting-packages` / `waiting-targets` / `skipped-targets-missing` / `profile_missing=` to `boot_state`, and the WebUI surfaces missing-at-load warnings on the home page.
+- **ClockGuard anti-detection hardening and default sysfs hiding (#37)**: hardens cross-process CPU clock hooks against unprivileged probes by excluding app / isolated / same-UID targets, adding cross-process thread timer and `clock_nanosleep` virtualization, preventing live target slots from LRU eviction, converging block/syscall error behavior, and removing cross-clock clamping; hides `/sys/module/clockguard` and `/sys/module/pathmask` from apps by default through independent PathMask `app_hide_path` rules with module-notifier cleanup and explicit degraded reporting.
+- **ClockGuard hit diagnostics and updated defaults for fresh installs (#37)**: adds opt-in `hit_log` / `hit_log_seq` diagnostics with separate matched/unmatched rate limits; fresh installs now default `deny_mode` to `einval` and extend `target_comms` with `sui,daemon,busybox` (existing persisted configs are preserved untouched).
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.4 / versionCode 64.
+
+### Validation and upgrading
+
+- Passed full local and CI verification: shell build/packaging tests, `test-clockguard-hide.sh`, per-app profile tests (including 6 new boot-wait and mid-pass mount race cases), PowerShell packaging tests (15/15), WebUI headless smoke tests (69/69), and i18n coverage (834 entries); CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Verified after flashing and rebooting on a OnePlus 13 (`android15-6.6`, KernelSU): all 4/4 `/storage/emulated/0/...` per-app rules committed and enforced on unlock (all 4 target UIDs receive `ENOENT`, control UID still sees the directory), `clockguard` (`posix_cpu`, 7 hooks) and `app_hide_path` (`/sys/module/clockguard,/sys/module/pathmask`) active with `missed=0`.
+- Both `pathmask.ko` and `clockguard.ko` changed, so flash the full module zip and reboot. Configurations from 2.9.3 require no migration.
+
+# PathMask 2.9.3
+
+## 简体中文
+
+- **无法解析的路径不再导致整批回滚（#24 / #35）**：内核解析逐应用路径返回 `-ENOENT` / `-ENOTDIR` 时（例如 KernelSU 仅向 root 提供的 `/system/bin/su`），该路径会被跳过，其余路径照常提交；其他错误仍会作废整批。`app-profiles.sh` 在日志、`boot_state`（`profile_skipped=`）中记录被跳过的路径与 UID，WebUI 在应用结果、主页状态和详情页"内核已跳过"标记中列出。脚本搭配旧版内核模块时仍整批中止，但会指明是哪条路径、哪个 UID。
+- **配置文件容错与精确报错（#35）**：不属于任何 `app` / `uid` 条目的 `path` 行和同一条目内的重复路径改为忽略并给出带行号的警告，其余规则照常加载，下次"应用到模块"时写回干净的文件。真正格式错误的行仍会拒绝整个文件，但报错为 `invalid app profile configuration: line N: <原因>: <内容>`，并在主页、日志与诊断中显示。
+- **按路径批量设置（#35）**：WebUI 解析配置的规则与 `service.sh` 对齐（含行尾 `\r`、孤立行、重复路径），不再因读取失败让"批量写入草稿"与"应用到模块"一直禁用；按钮无法执行时会说明缺少什么。
+- **删除已应用的路径（#35）**：批量页中仅从本次批量列表移除路径的"删"改名为"移出"，并新增"选中包含这些路径的目标"；同一 UID 同时存在应用规则和 UID 规则时，详情页提示该路径"也在其他规则中生效"。
+- **行为变化**：没有任何路径的应用 / UID 规则（例如删光路径后留下的 `app <user> <pkg> 1 1`）在应用时会从 `app_profiles.conf` 中删除；路径若在稍后才出现（如延迟挂载的存储），需要重新应用一次。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.3 / versionCode 63。
+
+### 验证与升级
+
+- 本版已通过本地 WebUI 无头冒烟测试（68/68）、i18n 翻译覆盖（810 条）与逐应用规则 Shell 回归测试（67 项，含模拟内核跳过 / 旧内核 / 其他错误 / 回执不符等用例）；CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 已在 OnePlus 13（`android15-6.6`，KernelSU）真机验证：含 `/system/bin/su` 的规则被内核跳过且其余路径生效、旧内核模块下的精确报错、孤立 / 重复 / 错误行的处理、对普通应用按路径批量写入并应用、删除已应用路径，以及无路径条目的清理。
+- 内核模块有改动（逐应用路径事务的跳过逻辑），请完整更新模块。与 2.9.2 配置兼容，无需迁移。
+
+## English
+
+- **An unresolvable path no longer rolls back the whole batch (#24 / #35)**: when the kernel cannot resolve a per-app path (`-ENOENT` / `-ENOTDIR`, e.g. `/system/bin/su`, which KernelSU only provides to root), that path is skipped and the rest are committed; any other error still voids the batch. `app-profiles.sh` records skipped paths and UIDs in the log and `boot_state` (`profile_skipped=`), and the WebUI lists them in the apply result, the home status and a "Skipped by kernel" badge in the detail editor. With an older kernel module the scripts still abort the whole batch, but name the rejected path and UID.
+- **Tolerant config loading with precise errors (#35)**: `path` lines that belong to no `app` / `uid` entry and repeated paths within one entry are ignored with a line-numbered warning, the remaining rules load, and the next "Apply to module" writes a clean file. Genuinely malformed lines still reject the file, now reported as `invalid app profile configuration: line N: <reason>: <line>` on the home page, in logs and in diagnostics.
+- **Batch-by-path (#35)**: the WebUI parses the config with the same rules as `service.sh` (trailing `\r`, orphan lines, repeated paths), so a read failure no longer leaves "Write batch draft" and "Apply to module" disabled; the button explains what is missing when it cannot run.
+- **Removing applied paths (#35)**: on the batch page, "删", which only dropped a path from the batch list, is now "Drop", with a new "select targets containing these paths" action; when one UID has both an app rule and a UID rule, the detail editor flags paths that are also active in the other rule.
+- **Behaviour change**: app / UID rules without any path (such as an `app <user> <pkg> 1 1` left after deleting every path) are removed from `app_profiles.conf` on apply; a path that only appears later (e.g. late-mounted storage) needs another apply.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.3 / versionCode 63.
+
+### Validation and upgrading
+
+- Local verification passed for WebUI headless smoke tests (68/68), i18n coverage (810 entries), and per-app profile shell tests (67 cases, including mocked kernel skip / old kernel / other error / receipt mismatch); CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Verified on a OnePlus 13 (`android15-6.6`, KernelSU): a rule containing `/system/bin/su` is skipped by the kernel while the other paths take effect, precise errors with the older kernel module, handling of orphan / repeated / malformed lines, batch-by-path write and apply for an ordinary app, deleting applied paths, and pruning pathless entries.
+- The kernel module changed (skip handling in the per-app path transaction), so update the whole module. Configurations from 2.9.2 require no migration.
+
+# PathMask 2.9.2
+
+## 简体中文
+
+- **共享 UID 应用的逐应用规则（#24 / #32）**：通过 `sharedUserId` 与其他应用共用 UID 的应用无法按应用单独隐藏，此前应用规则时只报 `cannot verify UID ownership` 并整批回滚。现在 `app-profiles.sh` 分别报告"未安装""与哪些应用共用 UID""不是普通应用 UID""包管理器查询失败"等原因，并提示改用手动黑名单 UID 规则；`app` 行遇到共享 UID 仍会拒绝，不会被静默放行。
+- **WebUI 一键转换为 UID 规则（#32）**：应用到模块前检测已启用的共享 UID 应用规则，弹窗列出共用该 UID 的应用，可一键将路径与开关合并进 `uid:<UID>` 规则后继续应用；后端拒绝原因也会以中英文可读提示展示。
+- **旧版黑名单迁移（#32）**：从 v2.8.x 自动迁移时，共享 UID 的应用改为生成去重后的 `uid <UID>` 规则并在迁移报告中标注 `shared-uid`，不再静默跳过。
+- **诊断新增包管理器查询（#32）**：诊断"关键事实"显示 `cmd package list packages -U` 是否成功、返回记录数及失败原因（含 `pm` 回退），并列出仍以应用规则配置的共享 UID 应用。
+- **保存草稿与删除 UID 的操作反馈（#33）**：保存草稿后弹出提示并可直接跳转"应用到模块"，按钮变为"已保存"；状态行区分"有未保存的更改 / 已保存草稿（未应用）/ 已应用到模块"；"撤销更改"仅在有改动时可用。"删除此 UID"先确认，删除后自动展开并定位到手动 UID 列表中的该行（删除线 + "待删除"标记），提示条提供"撤销"。
+- **行为变化**：未启用且没有路径的空应用草稿在应用时会从 `app_profiles.conf` 中删除，不再写入 `app <user> <pkg> 0 0` 占位行。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.2 / versionCode 62。
+
+### 验证与升级
+
+- 本版已通过本地 WebUI 无头冒烟测试（62/62）、i18n 翻译覆盖（774 条）与逐应用规则 Shell 回归测试（52 项，含共享 UID / 未安装 / 越界 / 包列表为空等用例）；CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 已在 OnePlus 13（`android15-6.6`，KernelSU）真机验证：设备自带 awk 下的 UID 解析、共享 UID 应用转换为 UID 规则并由内核确认生效、保存草稿 / 撤销 / 删除 UID 的反馈，以及诊断中的包管理器查询。
+- 本版仅改动 WebUI 与 Shell 脚本，内核模块代码与 2.9.1 相同；与 2.9.1 配置完全兼容，无需额外迁移。
+
+## English
+
+- **Per-app rules for shared-UID packages (#24 / #32)**: packages that share a UID via `sharedUserId` cannot be hidden individually; applying such a rule used to fail with an opaque `cannot verify UID ownership` and roll back the whole batch. `app-profiles.sh` now reports the actual reason (not installed, which packages share the UID, not an ordinary app UID, package-manager query failed) and suggests a manual blacklist UID rule; `app` lines with a shared UID are still refused rather than silently applied.
+- **One-tap conversion to UID rules in the WebUI (#32)**: before applying, enabled per-app rules whose UID is shared trigger a dialog listing the co-owning packages, with an option to merge the paths and switches into a `uid:<UID>` rule and continue; backend rejections are shown as readable zh/en messages.
+- **Legacy blacklist migration (#32)**: during automatic v2.8.x migration, shared-UID packages now become one deduplicated `uid <UID>` rule, reported as `shared-uid`, instead of being silently skipped.
+- **Package-manager check in diagnostics (#32)**: the diagnostics "Key facts" show whether `cmd package list packages -U` succeeds, how many records it returned and why it failed (with the `pm` fallback), and list shared-UID packages still configured as app rules.
+- **Feedback for saving drafts and removing UIDs (#33)**: saving a draft shows a toast with a shortcut to "Apply to module" and turns the button into "Saved"; the status line distinguishes unsaved changes / saved draft (not applied) / applied to module; "Revert changes" is only enabled when there is something to revert. "Remove this UID" now asks for confirmation, then expands and focuses the row in the manual UID list (struck through with a "pending removal" badge), with an Undo action in the toast.
+- **Behaviour change**: a disabled app draft with no paths is now removed from `app_profiles.conf` on apply instead of being written as an `app <user> <pkg> 0 0` placeholder.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.2 / versionCode 62.
+
+### Validation and upgrading
+
+- Local verification passed for WebUI headless smoke tests (62/62), i18n coverage (774 entries), and per-app profile shell tests (52 cases, including shared-UID, not-installed, out-of-range, and empty-inventory cases); CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Verified on a OnePlus 13 (`android15-6.6`, KernelSU): UID resolution with the device's own awk, converting a shared-UID app rule into a UID rule confirmed by the kernel, draft save / revert / UID removal feedback, and the diagnostics package-manager check.
+- This release only changes the WebUI and shell scripts; the kernel module code is identical to 2.9.1. Configurations from 2.9.1 require no migration.
+
+# PathMask 2.9.1
+
+## 简体中文
+
+- **VFS 内部路径拦截与热路径加固（#28）**：读/打开路径拦截迁移到内核内部 VFS 边界（`path_lookupat` + `do_filp_open`），生效时自动替代 7 个传统 `__arm64_sys_*` 读/打开探针（`vfs_hooks_active=2`），符号不可解析时自动回退；结合 128 位 RCU 安全 Bloom 过滤器、排序 UID 二分查找、父目录 `getdents64` 过滤、entry 未命中跳过 return trampoline，以及 `0600`/`0400` sysfs 权限与 `vfs_hooks_active`/`missed` 诊断指标。
+- **ClockGuard 内部 `posix_cpu_*` 拦截后端（#28）**：新增直接挂钩 `posix_cpu_clock_get`、`posix_cpu_clock_getres` 与 `posix_cpu_timer_create`（不可用时回退 syscall 探针），在内核态直接读写 `timespec64` 并消除 `CLOCK_MONOTONIC` / `CLOCK_REALTIME` 热路径开销；新增只读 sysfs 参数 `hook_backend`（`posix_cpu` / `syscall` / `none`）并在 WebUI 主页与诊断报告展示。
+- **修复 Android 16 FUSE / `Android/data` 逐应用规则提交返回 `EOPNOTSUPP`（#29 / #30）**：允许尚未物化 inode（`i_ino == 0`、`inode_ok = false`）的逐应用目标降级走路径匹配钩子（与旧版共享路径一致），同步维护 `pm_has_path_only_targets` 的 RCU 宽进严出标记使其同时覆盖 VFS 后端与 syscall 回退路径；统一规范化非根目录尾部 `/`，在内核拒收报错中附带具体路径，并在 WebUI 提交失败时自动回滚恢复磁盘配置。
+- **修复临时目录残留与 WebUI 诊断误判（#29 / #30）**：修复 `service.sh` 编译重试时残留 `.profile-build.*` 目录并补充 `HUP`/`INT`/`TERM` 清理 trap 与开机清扫残留目录；收紧 `summarizeDmesg()` 以排除无关 F2FS / `ext4` / `/system_dlkm/` / 其他模块日志误判，并将 `abogki` 内核提示修正为通用的 `OEM GKI (OGKI)`。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.1 / versionCode 61。
+
+### 验证与升级
+
+- 本版已通过本地 WebUI 无头冒烟测试（58/58）、i18n 翻译覆盖（739 条）、Shell/PowerShell 打包与逐应用规则回归测试；合并前各 KMI 内核代码已在 PR #28 的 7 路 DDK + QEMU 冒烟测试（`android13-5.10` 至 `android16-6.12` 72/72、`android12-5.10` 65/65）及 OnePlus 13 真机上验证，并由 CI 覆盖全部 8 个 KMI（`android12-5.10` 至 `android17-6.18`）的编译与 ZIP 打包。
+- 安装与设备 KMI 匹配的 KernelSU ZIP；与 2.9.0 配置完全兼容，无需额外迁移。
+
+## English
+
+- **Internal VFS path interception and hot-path hardening (#28)**: moved read/open path interception onto internal VFS boundaries (`path_lookupat` + `do_filp_open`), automatically superseding the 7 legacy `__arm64_sys_*` read/open probes when active (`vfs_hooks_active=2`) with automatic fallback; added RCU-safe 128-bit Bloom filters, binary search over sorted UIDs, parent-directory `getdents64` filtering, return-trampoline skips on entry misses, `0600`/`0400` sysfs permissions, and `vfs_hooks_active`/`missed` diagnostics.
+- **ClockGuard internal `posix_cpu_*` backend (#28)**: hooks `posix_cpu_clock_get`, `posix_cpu_clock_getres`, and `posix_cpu_timer_create` directly (with syscall fallback) to eliminate overhead on `CLOCK_MONOTONIC`/`CLOCK_REALTIME` hot paths, and exposes read-only `hook_backend` (`posix_cpu`/`syscall`/`none`) in WebUI stats and diagnostics.
+- **Fixed `-EOPNOTSUPP` on Android 16 FUSE / `Android/data` per-app rules (#29 / #30)**: `pm_add_app_target()` now allows unmaterialised FUSE inodes (`i_ino == 0`) to fall back to path-matching hooks just like legacy `target_paths`, updating `pm_has_path_only_targets` across RCU publications so both VFS and syscall backends cover them; normalized trailing slashes across kernel, `app-profiles.sh`, and WebUI, added the rejected path to failure messages, and rolled back runtime rules on failed staged applies.
+- **Fixed `.profile-build.*` temp directory leaks and dmesg diagnostic false positives (#29 / #30)**: cleaned up prior `.profile-build.*` workspaces across compile retries, added `HUP`/`INT`/`TERM` traps and boot-time stale staging sweeps, filtered unrelated F2FS/`ext4`/`/system_dlkm/`/other-module lines out of CRC/loader error counts, and changed the `abogki` hint label to generic `OEM GKI (OGKI)`.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.1 / versionCode 61.
+
+### Validation and upgrading
+
+- Local verification passed for WebUI headless smoke tests (58/58), i18n coverage (739 entries), packaging scripts, and per-app profile tests; pre-merge kernel builds and QEMU smoke suites (`android13-5.10`–`android16-6.12` 72/72, `android12-5.10` 65/65) plus live OnePlus 13 verification passed for the VFS/ClockGuard backend changes, and CI builds and packages all 8 KMIs (`android12-5.10` through `android17-6.18`).
+- Install the KernelSU ZIP matching your device KMI; configurations from 2.9.0 require no migration.
+
+# PathMask 2.9.0
+
+## 简体中文
+
+- **两级符号解析与 `kretprobe` 兼容回退（#24）**：升级 KallRecon 至上游提交 [60df897e](https://github.com/Dere3046/KallRecon/commit/60df897e8d09a9b616637f6d101126f71e199f33)，并将符号解析抽象为共享的 `auto` / `kallrecon` / `probe` 三模式（`ksu-module/symres.conf` 默认 `auto`）。KallRecon 失败时不再直接拒绝加载，而是自动回退到 `register_kretprobe(..., KPROBE_FLAG_DISABLED)`，不新增 `register_kprobe` 导入，同时用 `sprint_symbol()` 校验函数入口；只读 sysfs 参数 `symres`、`symres_method`、`kallrecon_status` 暴露解析方式与状态。
+- **修复 WebUI 诊断误判与 `service.sh` 错误记录**：`service.sh` 捕获 `insmod` stderr 写入 `load_fail_reason`；WebUI 诊断页根据 `dmesg` 与 `failReason` 区分 KMI/CRC 拒绝与 `kallsyms` 初始化失败，不再误报“KMI / OEM 内核 CRC 不兼容”，并在关键事实段展示当前符号解析方式。
+- **ClockGuard 跨进程 CPU 时钟防护（`clockguard.ko`）**：新增可选伴生模块与 WebUI 主页概览/控制，支持 `freeze`（默认，仅冻结目标进程快照 `dt=0`）与 `block` 双模式、`eperm`/`einval` 拒绝语义、`apps`/`deny` 作用域及 `block_cross_proc` 热开关；同步修复 `clockguard.c` 在 KallRecon 失败时调用空指针 `kallrecon_klp` 导致的内核 panic，使其同样享受 `symres` 自动回退。
+- **逐应用隐藏规则与 V2 Liquid Glass WebUI**：黑名单模式改由 `app_profiles.conf` 按应用（含普通应用直接 UID、多用户 UID 与路径通配/前缀 `???`/`dir:`/`any:`）独立管理路径并经 RCU 快照原子提交内核；WebUI 升级为半透明液态玻璃风格，支持按路径批量编辑、过时配置一键清理（含自动备份/撤销）、独立状态与诊断历史，以及无头冒烟与翻译全覆盖测试门禁。
+- **独立规则模式与 v2.8.x 自动迁移**：`deny`（黑名单）、`global`（全局）与 `allow`（白名单）各自保存独立的路径与 `hide_dirents` 配置并支持热重载确认；首次从 v2.8.x 升级启动时自动迁移旧黑名单/全局/白名单配置并生成一次性迁移提示。
+- **版本同步**：模块、WebUI 和八份更新清单统一到 2.9.0 / versionCode 60。
+
+### 验证与升级
+
+- 本地 DDK 容器编译覆盖 `android12-5.10` 至 `android16-6.12` 共 7 个 KMI（确认 `pathmask.ko` 与 `clockguard.ko` 均无 `register_kprobe` 导入），并在 QEMU 上完成全部 7 个 GKI 内核的 `symres=auto` 与 `5.10` / `6.1` / `6.12` 的 `symres=probe` / 非法参数拒绝冒烟测试。
+- 已在 OnePlus 13（`6.6.118-android15-8-abogki`）真机实测 `symres=auto`（KallRecon `60df897e`，恢复 110,538 个符号）、`symres.conf=probe` 强制回退、`symres=bogus` 参数拒绝以及逐应用规则提交与 ClockGuard `freeze` 模式。
+- 项目 CI 覆盖 Android 12 / 5.10 至 Android 17 / 6.18 共 8 个 KMI、WebUI 无头测试/翻译覆盖与打包/升级迁移回归测试。
+- 安装与设备 KMI 匹配的 KernelSU ZIP。从 v2.8.x 升级的设备会在首次开机时自动迁移现有配置并保留旧文件备份；本版新增 `symres.conf`（默认 `auto`），无需手动迁移。
+
+## English
+
+- **Two-tier symbol resolution with `kretprobe` fallback (#24)**: bumped KallRecon to upstream [60df897e](https://github.com/Dere3046/KallRecon/commit/60df897e8d09a9b616637f6d101126f71e199f33) and introduced shared `symres=auto|kallrecon|probe` resolution (`ksu-module/symres.conf`, default `auto`). When KallRecon recovery fails in `auto` mode, modules warn and fall back to `register_kretprobe(..., KPROBE_FLAG_DISABLED)` without importing `register_kprobe`, verifying resolved entry points via `sprint_symbol()` and exposing `symres`, `symres_method`, and `kallrecon_status` over sysfs.
+- **Fixed WebUI diagnostic misdiagnosis and `service.sh` error capture**: `service.sh` now captures `insmod` stderr into `load_fail_reason`, and the WebUI diagnostic verdict distinguishes `kallsyms` init failures from actual KMI/CRC rejections while surfacing active symbol-resolution details under Key facts.
+- **ClockGuard cross-process POSIX CPU clock guard (`clockguard.ko`)**: added an optional companion module with WebUI home overview and controls supporting `freeze` (default, targeted snapshot `dt=0`) and `block` modes, `eperm`/`einval` responses, `apps`/`deny` scopes, and live `block_cross_proc` toggling; also fixed a NULL-pointer dereference in `clockguard.c` when KallRecon failed so it shares the two-tier `symres` fallback.
+- **Per-app hide rules and V2 Liquid Glass WebUI**: denylist mode now manages per-app and direct ordinary-UID rules in `app_profiles.conf` (including `???`/`dir:`/`any:` expansion) published via RCU snapshots; refreshed the WebUI with batch-by-path editing, one-click stale config pruning with backup/undo, and a headless smoke + i18n test suite.
+- **Decoupled rule modes and automatic v2.8.x upgrade migration**: `deny`, `global`, and `allow` modes store independent path lists and `hide_dirents` settings with reload receipts, and first boot after upgrading from v2.8.x automatically migrates existing configs into the new layout.
+- **Version synchronization**: module metadata, WebUI, and all eight update manifests use 2.9.0 / versionCode 60.
+
+### Validation and upgrading
+
+- Local DDK builds passed across seven KMIs (`android12-5.10` through `android16-6.12`) with zero `register_kprobe` imports in `pathmask.ko` or `clockguard.ko`, and QEMU smoke tests passed across all seven GKI kernels for `symres=auto` plus `symres=probe` and invalid-parameter rejection on `5.10`, `6.1`, and `6.12`.
+- Live device verification on OnePlus 13 (`6.6.118-android15-8-abogki`) confirmed `symres=auto` (`110,538` symbols via KallRecon `60df897e`), `symres.conf=probe` fallback, `symres=bogus` rejection, per-app profile commits, and ClockGuard `freeze` mode.
+- CI covers eight KMIs from Android 12 / 5.10 through Android 17 / 6.18, headless WebUI/i18n checks, and packaging/migration regression tests.
+- Install the KernelSU ZIP matching your device KMI. Existing v2.8.x setups auto-migrate on first boot while preserving legacy config backups; `symres.conf` defaults to `auto` with no manual migration required.
+
 # PathMask 2.8.3
 
 ## 简体中文

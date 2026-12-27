@@ -8,6 +8,8 @@ KO_NAME=pathmask.ko
 KO_PATH="$MODDIR/$KO_NAME"
 PROC_GUARD_KO_NAME=procguard.ko
 PROC_GUARD_KO_PATH="$MODDIR/$PROC_GUARD_KO_NAME"
+CLOCK_GUARD_KO_NAME=clockguard.ko
+CLOCK_GUARD_KO_PATH="$MODDIR/$CLOCK_GUARD_KO_NAME"
 SCENE_WATCH_SCRIPT="$MODDIR/scene-debugfs-watch.sh"
 SCENE_PACKAGE="com.omarea.vtools"
 PERSIST_DIR="/data/adb/pathmask"
@@ -28,12 +30,22 @@ MOD_WAIT_SECONDS_CONFIG="$MODDIR/wait_seconds.conf"
 MOD_ENABLE_SYSCALL_HOOKS_CONFIG="$MODDIR/enable_syscall_hooks.conf"
 MOD_SYSCALL_HOOKS_CONFIG="$MODDIR/syscall_hooks.conf"
 MOD_WRITE_OP_POLICY_CONFIG="$MODDIR/write_op_policy.conf"
+MOD_SYMRES_CONFIG="$MODDIR/symres.conf"
 MOD_AUTO_SCENE_DEBUGFS_CONFIG="$MODDIR/auto_scene_debugfs.conf"
 MOD_PROC_GUARD_CONFIG="$MODDIR/procguard.conf"
+MOD_CLOCK_GUARD_CONFIG="$MODDIR/clockguard.conf"
+MOD_CLOCK_GUARD_ACTION_MODE_CONFIG="$MODDIR/clockguard_action_mode.conf"
+MOD_CLOCK_GUARD_DENY_MODE_CONFIG="$MODDIR/clockguard_deny_mode.conf"
+MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG="$MODDIR/clockguard_target_comms.conf"
+MOD_CLOCK_GUARD_HIDE_SYSFS_CONFIG="$MODDIR/clockguard_hide_sysfs.conf"
 MOD_APP_PROFILES_CONFIG="$MODDIR/app_profiles.conf"
 
 CONFIG_PATH="$PERSIST_DIR/target_path.conf"
 HIDE_DIRENTS_CONFIG="$PERSIST_DIR/hide_dirents.conf"
+GLOBAL_CONFIG_PATH="$PERSIST_DIR/global_target_path.conf"
+GLOBAL_HIDE_DIRENTS_CONFIG="$PERSIST_DIR/global_hide_dirents.conf"
+ALLOW_CONFIG_PATH="$PERSIST_DIR/allow_target_path.conf"
+ALLOW_HIDE_DIRENTS_CONFIG="$PERSIST_DIR/allow_hide_dirents.conf"
 SCOPE_MODE_CONFIG="$PERSIST_DIR/scope_mode.conf"
 DENY_UIDS_CONFIG="$PERSIST_DIR/deny_uids.conf"
 DENY_PACKAGES_CONFIG="$PERSIST_DIR/deny_packages.conf"
@@ -44,10 +56,20 @@ WAIT_SECONDS_CONFIG="$PERSIST_DIR/wait_seconds.conf"
 ENABLE_SYSCALL_HOOKS_CONFIG="$PERSIST_DIR/enable_syscall_hooks.conf"
 SYSCALL_HOOKS_CONFIG="$PERSIST_DIR/syscall_hooks.conf"
 WRITE_OP_POLICY_CONFIG="$PERSIST_DIR/write_op_policy.conf"
+SYMRES_CONFIG="$PERSIST_DIR/symres.conf"
 AUTO_SCENE_DEBUGFS_CONFIG="$PERSIST_DIR/auto_scene_debugfs.conf"
 PROC_GUARD_CONFIG="$PERSIST_DIR/procguard.conf"
+CLOCK_GUARD_CONFIG="$PERSIST_DIR/clockguard.conf"
+CLOCK_GUARD_ACTION_MODE_CONFIG="$PERSIST_DIR/clockguard_action_mode.conf"
+CLOCK_GUARD_DENY_MODE_CONFIG="$PERSIST_DIR/clockguard_deny_mode.conf"
+CLOCK_GUARD_TARGET_COMMS_CONFIG="$PERSIST_DIR/clockguard_target_comms.conf"
+CLOCK_GUARD_HIDE_SYSFS_CONFIG="$PERSIST_DIR/clockguard_hide_sysfs.conf"
+CLOCK_GUARD_HIDE_PATH="/sys/module/clockguard"
+CLOCKGUARD_HIDE_ACTIVE=0
+CLOCKGUARD_HIDE_DEGRADED=0
 APP_PROFILES_CONFIG="$PERSIST_DIR/app_profiles.conf"
 RULE_MODE_CONFIG="$PERSIST_DIR/rule_mode.conf"
+MIGRATION_REPORT_PATH="$PERSIST_DIR/v2_migration_report"
 RELOAD_LOCK_DIR="$PERSIST_DIR/.profile-apply-lock"
 SCENE_DEBUGFS_PATHS_PATH="$PERSIST_DIR/scene_debugfs_paths"
 SCENE_DEBUGFS_STATE_PATH="$PERSIST_DIR/scene_debugfs_state"
@@ -64,6 +86,7 @@ WAIT_SECONDS=60
 ENABLE_SYSCALL_HOOKS=0
 SYSCALL_HOOKS=""
 WRITE_OP_POLICY=passthrough
+SYMRES=auto
 AUTO_SCENE_DEBUGFS=0
 SCENE_DEBUGFS_PATHS=""
 SCENE_DEBUGFS_COUNT=0
@@ -74,8 +97,8 @@ RULE_MODE=""
 SCENE_WATCH_STARTED=0
 # A background reload may outlive the UI request that started its watcher.
 if [ "${PATHMASK_SCENE_WATCH_RELOAD:-0}" = "1" ]; then
-	unset PATHMASK_RULE_MODE_REQUEST PATHMASK_PROFILE_REQUEST PATHMASK_APP_PROFILES_STAGE
-	unset PATHMASK_REQUIRE_RELOAD_RECEIPT PATHMASK_RESET_FAIL_GUARD PATHMASK_IGNORE_FAIL_GUARD
+	unset PATHMASK_RULE_MODE_REQUEST PATHMASK_PROFILE_REQUEST PATHMASK_APP_PROFILES_STAGE PATHMASK_TARGET_PATHS_STAGE
+	unset PATHMASK_REQUIRE_RELOAD_RECEIPT PATHMASK_RESET_FAIL_GUARD PATHMASK_IGNORE_FAIL_GUARD PATHMASK_CLOCKGUARD_SYNC
 fi
 RULE_MODE_REQUEST=${PATHMASK_RULE_MODE_REQUEST:-}
 REQUIRE_RELOAD_RECEIPT=${PATHMASK_REQUIRE_RELOAD_RECEIPT:-0}
@@ -135,6 +158,14 @@ log_e() {
 	log -p e -t "$LOG_TAG" "$*"
 }
 
+log_w() {
+	log -p w -t "$LOG_TAG" "$*"
+}
+
+# Extra "key=value" lines (already formatted, one per line) appended to the
+# next boot_state write; used for per-app rule warnings of a loaded module.
+BOOT_STATE_EXTRA=""
+
 write_boot_state() {
 	STATE="$1"
 	DETAIL="$2"
@@ -148,6 +179,7 @@ write_boot_state() {
 		[ -n "$DEADLINE" ] && printf 'deadline=%s\n' "$DEADLINE"
 		[ -n "$DETAIL" ] && printf 'detail=%s\n' "$DETAIL"
 		[ -n "$RULE_MODE" ] && printf 'rule_mode=%s\n' "$RULE_MODE"
+		[ -n "$BOOT_STATE_EXTRA" ] && printf '%s' "$BOOT_STATE_EXTRA"
 	} > "$BOOT_STATE_PATH" 2>/dev/null || true
 }
 
@@ -322,6 +354,10 @@ init_persistent_config() {
 		log_i "could not create $PERSIST_DIR, using module config"
 		CONFIG_PATH="$MOD_CONFIG_PATH"
 		HIDE_DIRENTS_CONFIG="$MOD_HIDE_DIRENTS_CONFIG"
+		GLOBAL_CONFIG_PATH="$MOD_CONFIG_PATH"
+		GLOBAL_HIDE_DIRENTS_CONFIG="$MOD_HIDE_DIRENTS_CONFIG"
+		ALLOW_CONFIG_PATH="$MOD_CONFIG_PATH"
+		ALLOW_HIDE_DIRENTS_CONFIG="$MOD_HIDE_DIRENTS_CONFIG"
 		SCOPE_MODE_CONFIG="$MOD_SCOPE_MODE_CONFIG"
 		DENY_UIDS_CONFIG="$MOD_DENY_UIDS_CONFIG"
 		DENY_PACKAGES_CONFIG="$MOD_DENY_PACKAGES_CONFIG"
@@ -332,50 +368,64 @@ init_persistent_config() {
 		ENABLE_SYSCALL_HOOKS_CONFIG="$MOD_ENABLE_SYSCALL_HOOKS_CONFIG"
 		SYSCALL_HOOKS_CONFIG="$MOD_SYSCALL_HOOKS_CONFIG"
 		WRITE_OP_POLICY_CONFIG="$MOD_WRITE_OP_POLICY_CONFIG"
+		SYMRES_CONFIG="$MOD_SYMRES_CONFIG"
 		AUTO_SCENE_DEBUGFS_CONFIG="$MOD_AUTO_SCENE_DEBUGFS_CONFIG"
 		PROC_GUARD_CONFIG="$MOD_PROC_GUARD_CONFIG"
+		CLOCK_GUARD_CONFIG="$MOD_CLOCK_GUARD_CONFIG"
+		CLOCK_GUARD_ACTION_MODE_CONFIG="$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG"
+		CLOCK_GUARD_DENY_MODE_CONFIG="$MOD_CLOCK_GUARD_DENY_MODE_CONFIG"
+		CLOCK_GUARD_TARGET_COMMS_CONFIG="$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG"
+		CLOCK_GUARD_HIDE_SYSFS_CONFIG="$MOD_CLOCK_GUARD_HIDE_SYSFS_CONFIG"
 		APP_PROFILES_CONFIG="$MOD_APP_PROFILES_CONFIG"
 		return
 	fi
 
 	chmod 0700 "$PERSIST_DIR" 2>/dev/null || true
+	IS_FRESH_INSTALL=0
+	if [ ! -e "$RULE_MODE_CONFIG" ] && [ ! -e "$SCOPE_MODE_CONFIG" ] && [ ! -e "$CONFIG_PATH" ] &&
+	   [ ! -e "$GLOBAL_CONFIG_PATH" ] && [ ! -e "$ALLOW_CONFIG_PATH" ] &&
+	   [ ! -e "$DENY_PACKAGES_CONFIG" ] && [ ! -e "$DENY_UIDS_CONFIG" ] &&
+	   [ ! -e "$ALLOW_PACKAGES_CONFIG" ] && [ ! -e "$ALLOW_UIDS_CONFIG" ] &&
+	   [ ! -e "$APP_PROFILES_CONFIG" ]; then
+		IS_FRESH_INSTALL=1
+	fi
 	migrate_legacy_wait_seconds
 	migrate_allow_scope_split
 
 	HAD_SYSCALL_HOOKS_CONFIG=0
 	[ -f "$SYSCALL_HOOKS_CONFIG" ] && HAD_SYSCALL_HOOKS_CONFIG=1
 
-	# Upgrade-path migrations: if the user is still running the
-	# verbatim default from a previous release (we recognise it by
-	# its exact byte content via sha1sum), refresh that file from
-	# the current template. Customised configs are never touched.
-	#
-	# target_path.conf hash list, from oldest to newest:
-	#   - 6d0cc6.../c4a3da... : v2.2.0 - v2.2.7 default
-	#       (3 lines: scene-daemon / scene / SoterService)
-	#   - 14532d.../038f2e... : v2.2.8 - v2.2.9 default
-	#       (4 lines with `any:scene:` group)
-	# deny_packages.conf:
-	#   - 7ad1d9.../8b2b84... : v2.2.0 - v2.2.7 default
-	#       (3 packages, no holmes)
-	#   - b062c1.../27f6e8... : v2.2.8 - v2.2.9 default
-	#       (4 packages, with holmes)
-	# Each hash has both with-trailing-newline and without variants
-	# to cover the slight format drift between releases.
-	migrate_known_default \
-		"$CONFIG_PATH" \
-		"$MOD_CONFIG_PATH" \
-		"6d0cc64350e72f06456c80db047088531f5dc757,c4a3dabda772d3f3a4587f3a823beb1273eb6bce,14532d2af9980c1bae7a7462e27d9bdeededc82b,038f2eddd3228e34cc9173db41300647fdbce245"
-	migrate_known_default \
-		"$DENY_PACKAGES_CONFIG" \
-		"$MOD_DENY_PACKAGES_CONFIG" \
-		"7ad1d966a10590d44d8a1eb76176009f8e4a184d,8b2b84a4ffcb85e3cfca84079dd5468defd3e173,b062c10729966081b41d0e68f1dca051a0f0a522,27f6e8114e83d0d25134aa83d760da1944b3b884"
+	# Upgrade-path migration for earlier V2 dev builds that already had
+	# rule_mode.conf (global/allow) before global_* and allow_* path files were
+	# split apart. Copy legacy target_path/hide_dirents into that active mode's
+	# own files once and remove obsolete cross-mode migration marks.
+	if [ -f "$RULE_MODE_CONFIG" ] && [ ! -L "$RULE_MODE_CONFIG" ]; then
+		EXISTING_MODE="$(head -n 1 "$RULE_MODE_CONFIG" 2>/dev/null | tr -d '\r ' || true)"
+		case "$EXISTING_MODE" in
+			global)
+				[ -e "$GLOBAL_CONFIG_PATH" ] || [ ! -f "$CONFIG_PATH" ] || {
+					cp "$CONFIG_PATH" "$GLOBAL_CONFIG_PATH.tmp" && chmod 0600 "$GLOBAL_CONFIG_PATH.tmp" &&
+						mv -f "$GLOBAL_CONFIG_PATH.tmp" "$GLOBAL_CONFIG_PATH"
+				}
+				[ -e "$GLOBAL_HIDE_DIRENTS_CONFIG" ] || [ ! -f "$HIDE_DIRENTS_CONFIG" ] || {
+					cp "$HIDE_DIRENTS_CONFIG" "$GLOBAL_HIDE_DIRENTS_CONFIG.tmp" && chmod 0600 "$GLOBAL_HIDE_DIRENTS_CONFIG.tmp" &&
+						mv -f "$GLOBAL_HIDE_DIRENTS_CONFIG.tmp" "$GLOBAL_HIDE_DIRENTS_CONFIG"
+				}
+				;;
+			allow)
+				[ -e "$ALLOW_CONFIG_PATH" ] || [ ! -f "$CONFIG_PATH" ] || {
+					cp "$CONFIG_PATH" "$ALLOW_CONFIG_PATH.tmp" && chmod 0600 "$ALLOW_CONFIG_PATH.tmp" &&
+						mv -f "$ALLOW_CONFIG_PATH.tmp" "$ALLOW_CONFIG_PATH"
+				}
+				[ -e "$ALLOW_HIDE_DIRENTS_CONFIG" ] || [ ! -f "$HIDE_DIRENTS_CONFIG" ] || {
+					cp "$HIDE_DIRENTS_CONFIG" "$ALLOW_HIDE_DIRENTS_CONFIG.tmp" && chmod 0600 "$ALLOW_HIDE_DIRENTS_CONFIG.tmp" &&
+						mv -f "$ALLOW_HIDE_DIRENTS_CONFIG.tmp" "$ALLOW_HIDE_DIRENTS_CONFIG"
+				}
+				;;
+		esac
+		rm -f "$PERSIST_DIR"/.migrated-* 2>/dev/null || true
+	fi
 
-	seed_config_file "$CONFIG_PATH" "$MOD_CONFIG_PATH" ""
-	seed_config_file "$HIDE_DIRENTS_CONFIG" "$MOD_HIDE_DIRENTS_CONFIG" "1"
-	seed_config_file "$SCOPE_MODE_CONFIG" "$MOD_SCOPE_MODE_CONFIG" "deny"
-	seed_config_file "$DENY_UIDS_CONFIG" "$MOD_DENY_UIDS_CONFIG" ""
-	seed_config_file "$DENY_PACKAGES_CONFIG" "$MOD_DENY_PACKAGES_CONFIG" ""
 	seed_config_file "$ALLOW_UIDS_CONFIG" "$MOD_ALLOW_UIDS_CONFIG" ""
 	seed_config_file "$ALLOW_PACKAGES_CONFIG" "$MOD_ALLOW_PACKAGES_CONFIG" ""
 	seed_config_file "$ALLOW_SYSTEM_UIDS_CONFIG" "$MOD_ALLOW_SYSTEM_UIDS_CONFIG" "0
@@ -385,12 +435,31 @@ init_persistent_config() {
 	seed_config_file "$ENABLE_SYSCALL_HOOKS_CONFIG" "$MOD_ENABLE_SYSCALL_HOOKS_CONFIG" "1"
 	seed_config_file "$SYSCALL_HOOKS_CONFIG" "$MOD_SYSCALL_HOOKS_CONFIG" "newfstatat,statx,faccessat2,readlinkat,openat,openat2"
 	seed_config_file "$WRITE_OP_POLICY_CONFIG" "$MOD_WRITE_OP_POLICY_CONFIG" "passthrough"
+	seed_config_file "$SYMRES_CONFIG" "$MOD_SYMRES_CONFIG" "auto"
 	seed_config_file "$AUTO_SCENE_DEBUGFS_CONFIG" "$MOD_AUTO_SCENE_DEBUGFS_CONFIG" "0"
 	seed_config_file "$PROC_GUARD_CONFIG" "$MOD_PROC_GUARD_CONFIG" "0"
+	seed_config_file "$CLOCK_GUARD_CONFIG" "$MOD_CLOCK_GUARD_CONFIG" "0"
+	seed_config_file "$CLOCK_GUARD_ACTION_MODE_CONFIG" "$MOD_CLOCK_GUARD_ACTION_MODE_CONFIG" "freeze"
+	seed_config_file "$CLOCK_GUARD_DENY_MODE_CONFIG" "$MOD_CLOCK_GUARD_DENY_MODE_CONFIG" "einval"
+	seed_config_file "$CLOCK_GUARD_TARGET_COMMS_CONFIG" "$MOD_CLOCK_GUARD_TARGET_COMMS_CONFIG" "keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox"
+	seed_config_file "$CLOCK_GUARD_HIDE_SYSFS_CONFIG" "$MOD_CLOCK_GUARD_HIDE_SYSFS_CONFIG" "1"
 	# Don't change the config's existence while an explicit apply is staging
 	# its first ruleset. The WebUI owns the final atomic rename in that case.
 	if [ -z "${PATHMASK_PROFILE_REQUEST:-}" ]; then
 		seed_config_file "$APP_PROFILES_CONFIG" "$MOD_APP_PROFILES_CONFIG" ""
+	fi
+	# Fresh installs start directly in V2 per-app blacklist mode with an empty
+	# app list and empty independent global/allow configs.
+	if [ "$IS_FRESH_INSTALL" = "1" ] && [ -z "$RULE_MODE_REQUEST" ]; then
+		for EMPTY_CONF in "$GLOBAL_CONFIG_PATH" "$ALLOW_CONFIG_PATH"; do
+			: > "$EMPTY_CONF.tmp" && chmod 0600 "$EMPTY_CONF.tmp" && mv -f "$EMPTY_CONF.tmp" "$EMPTY_CONF"
+		done
+		for HIDE_CONF in "$GLOBAL_HIDE_DIRENTS_CONFIG" "$ALLOW_HIDE_DIRENTS_CONFIG"; do
+			printf '1\n' > "$HIDE_CONF.tmp" && chmod 0600 "$HIDE_CONF.tmp" && mv -f "$HIDE_CONF.tmp" "$HIDE_CONF"
+		done
+		printf 'deny\n' > "$RULE_MODE_CONFIG.tmp" && chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+			mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG"
+		log_i "fresh install initialized to rule_mode=deny (empty per-app list)"
 	fi
 
 	# Existing installs from v2.2.8 - v2.3.1 shipped enable_syscall_hooks=0
@@ -527,7 +596,7 @@ start_scene_debugfs_watcher() {
 
 	write_scene_debugfs_state "late-watching" "$APPLIED_ENABLED" "initial scan found no mount; detached background watcher starting"
 	(
-		unset PATHMASK_RULE_MODE_REQUEST PATHMASK_PROFILE_REQUEST PATHMASK_APP_PROFILES_STAGE
+		unset PATHMASK_RULE_MODE_REQUEST PATHMASK_PROFILE_REQUEST PATHMASK_APP_PROFILES_STAGE PATHMASK_TARGET_PATHS_STAGE
 		unset PATHMASK_REQUIRE_RELOAD_RECEIPT PATHMASK_RESET_FAIL_GUARD PATHMASK_IGNORE_FAIL_GUARD
 		export PATHMASK_SCENE_APPLIED="$APPLIED_ENABLED"
 		if command -v setsid >/dev/null 2>&1; then
@@ -837,16 +906,96 @@ APP_PROFILE_COUNT=0
 
 profile_cleanup() {
 	[ -n "$PROFILE_WORK" ] || return 0
-	rm -f "$PROFILE_WORK/input" "$PROFILE_WORK/requests" "$PROFILE_WORK/rules" "$PROFILE_WORK"/user-*
+	rm -f "$PROFILE_WORK/input" "$PROFILE_WORK/requests" "$PROFILE_WORK/raw-rules" \
+		"$PROFILE_WORK/rules" "$PROFILE_WORK/groups-seen" "$PROFILE_WORK/groups-ok" \
+		"$PROFILE_WORK/missing" "$PROFILE_WORK/missing.dedup" "$PROFILE_WORK/missing-groups" \
+		"$PROFILE_WORK/glob-hit" "$PROFILE_WORK/glob-miss" \
+		"$PROFILE_WORK/parse-diag" "$PROFILE_WORK/warnings" \
+		"$PROFILE_WORK"/user-* 2>/dev/null || true
 	rmdir "$PROFILE_WORK" 2>/dev/null || true
+	PROFILE_WORK=""
 }
 
 profile_compile() {
+	profile_cleanup
 	APP_PROFILE_ERROR="cannot create a private profile workspace"
 	mkdir -p "$PERSIST_DIR" || return 1
 	PROFILE_WORK=$(umask 077; mktemp -d "$PERSIST_DIR/.profile-build.XXXXXX") || return 1
 	trap profile_cleanup EXIT
+	trap 'profile_cleanup; exit 129' HUP
+	trap 'profile_cleanup; exit 130' INT
+	trap 'profile_cleanup; exit 143' TERM
 	pm_compile_app_profiles "$1" "$PROFILE_WORK" "$2"
+}
+
+# Log the configuration lines the compiler ignored and remember them for
+# boot_state (profile_ignored=<count> plus the first one).
+profile_report_ignored() {
+	PROFILE_IGNORED_COUNT=0
+	PROFILE_IGNORED_FIRST=""
+	[ -s "${APP_PROFILE_WARNINGS:-}" ] || return 0
+	while IFS= read -r PROFILE_IGNORED_LINE; do
+		PROFILE_IGNORED_COUNT=$((PROFILE_IGNORED_COUNT + 1))
+		[ -n "$PROFILE_IGNORED_FIRST" ] || PROFILE_IGNORED_FIRST="$PROFILE_IGNORED_LINE"
+		log_w "app profiles: ignored $PROFILE_IGNORED_LINE"
+	done < "$APP_PROFILE_WARNINGS"
+}
+
+# Log literal paths and any:<group>: groups that still did not exist when
+# compiling runtime per-app rules (e.g. wait timeout before storage mount).
+profile_report_missing() {
+	if [ -s "${APP_PROFILE_MISSING:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_LINE; do
+			[ -n "$PROFILE_MISSING_LINE" ] || continue
+			log_w "app profiles: target still missing for uid ${PROFILE_MISSING_LINE%% *}, skipped: ${PROFILE_MISSING_LINE#* }"
+		done < "$APP_PROFILE_MISSING"
+	fi
+	if [ -s "${APP_PROFILE_MISSING_GROUPS:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_GRP; do
+			[ -n "$PROFILE_MISSING_GRP" ] || continue
+			log_w "app profiles: group '${PROFILE_MISSING_GRP#* }' for ${PROFILE_MISSING_GRP%% *} has no resolving member, skipped"
+		done < "$APP_PROFILE_MISSING_GROUPS"
+	fi
+}
+
+# boot_state lines describing ignored lines, missing paths and kernel-skipped paths.
+profile_boot_extra() {
+	BOOT_STATE_EXTRA=""
+	if [ "${PROFILE_IGNORED_COUNT:-0}" -gt 0 ]; then
+		BOOT_STATE_EXTRA="profile_ignored=$PROFILE_IGNORED_COUNT
+profile_ignored_first=$PROFILE_IGNORED_FIRST
+"
+	fi
+	if [ -s "${APP_PROFILE_MISSING:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_LINE; do
+			[ -n "$PROFILE_MISSING_LINE" ] || continue
+			log_w "app profiles: target still missing for uid ${PROFILE_MISSING_LINE%% *}, skipped: ${PROFILE_MISSING_LINE#* }"
+			BOOT_STATE_EXTRA="${BOOT_STATE_EXTRA}profile_missing=$PROFILE_MISSING_LINE
+"
+		done < "$APP_PROFILE_MISSING"
+	fi
+	if [ -s "${APP_PROFILE_MISSING_GROUPS:-}" ]; then
+		while IFS= read -r PROFILE_MISSING_GRP; do
+			[ -n "$PROFILE_MISSING_GRP" ] || continue
+			log_w "app profiles: group '${PROFILE_MISSING_GRP#* }' for ${PROFILE_MISSING_GRP%% *} has no resolving member, skipped"
+		done < "$APP_PROFILE_MISSING_GROUPS"
+	fi
+	[ -n "${APP_PROFILE_SKIPPED:-}" ] || return 0
+	PROFILE_SKIPPED_REST="$APP_PROFILE_SKIPPED"
+	while [ -n "$PROFILE_SKIPPED_REST" ]; do
+		PROFILE_SKIPPED_LINE="${PROFILE_SKIPPED_REST%%
+*}"
+		case "$PROFILE_SKIPPED_REST" in
+			*'
+'*) PROFILE_SKIPPED_REST="${PROFILE_SKIPPED_REST#*
+}" ;;
+			*) PROFILE_SKIPPED_REST="" ;;
+		esac
+		[ -n "$PROFILE_SKIPPED_LINE" ] || continue
+		log_w "app profiles: kernel cannot resolve path for uid ${PROFILE_SKIPPED_LINE%% *}, skipped: ${PROFILE_SKIPPED_LINE#* }"
+		BOOT_STATE_EXTRA="${BOOT_STATE_EXTRA}profile_skipped=$PROFILE_SKIPPED_LINE
+"
+	done
 }
 
 profile_fail() {
@@ -859,6 +1008,10 @@ profile_fail() {
 
 profile_ack() {
 	if [ -n "$PROFILE_REQUEST" ]; then
+		# One line per path the kernel could not resolve and left out.
+		if [ -n "${APP_PROFILE_SKIPPED:-}" ]; then
+			printf '%s' "$APP_PROFILE_SKIPPED" | sed 's/^/PATHMASK_APP_PROFILES_SKIPPED /'
+		fi
 		printf 'PATHMASK_APP_PROFILES_OK %s %s\n' "$PROFILE_REQUEST" "$APP_PROFILE_COUNT"
 	fi
 }
@@ -1311,8 +1464,18 @@ apply_procguard() {
 			printf 'procguard did not load\n' >&2
 			return 1
 		fi
+		if clockguard_enabled && clockguard_hide_sysfs_enabled &&
+		   grep -q '^clockguard ' /proc/modules 2>/dev/null &&
+		   grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+			pathmask_app_hide_write "$(clockguard_hide_paths)" 2>/dev/null || true
+		fi
 		printf 'PATHMASK_PROCGUARD_OK enabled\n'
 	else
+		if clockguard_enabled && clockguard_hide_sysfs_enabled &&
+		   grep -q '^clockguard ' /proc/modules 2>/dev/null &&
+		   grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+			pathmask_app_hide_write "/sys/module/clockguard,/sys/module/pathmask" 2>/dev/null || true
+		fi
 		if grep -q '^procguard ' /proc/modules 2>/dev/null; then
 			rmmod procguard || return 1
 		fi
@@ -1324,19 +1487,404 @@ apply_procguard() {
 	fi
 }
 
+clockguard_enabled() {
+	[ "$(head -n 1 "$CLOCK_GUARD_CONFIG" 2>/dev/null | tr -d '\r ')" = "1" ]
+}
+
+# Default-on companion hardening.  Missing files mean the new default (1), so
+# upgrades get the protection without rewriting any existing path rules.
+clockguard_hide_sysfs_enabled() {
+	_cg_hide="$(head -n 1 "$CLOCK_GUARD_HIDE_SYSFS_CONFIG" 2>/dev/null | tr -d '\r ')"
+	case "$_cg_hide" in
+		0|false|False|no|No) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+clockguard_hide_paths() {
+	_cg_paths="/sys/module/clockguard,/sys/module/pathmask"
+	if grep -q '^procguard ' /proc/modules 2>/dev/null; then
+		_cg_paths="$_cg_paths,/sys/module/procguard"
+	fi
+	printf '%s\n' "$_cg_paths"
+}
+
+# Write and verify the independent app-class path in pathmask.  Clearing is
+# allowed on older pathmask builds (they cannot have the rule); setting is not.
+pathmask_app_hide_write() {
+	_pm_hide_value="$1"
+	CLOCKGUARD_HIDE_DEGRADED=0
+	if ! grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+		[ -z "$_pm_hide_value" ] && return 0
+		return 1
+	fi
+	if [ ! -w /sys/module/pathmask/parameters/app_hide_path ]; then
+		[ -z "$_pm_hide_value" ] && return 0
+		return 1
+	fi
+	printf '%s\n' "$_pm_hide_value" > /sys/module/pathmask/parameters/app_hide_path 2>/dev/null || return 1
+	if [ -n "$_pm_hide_value" ]; then
+		[ -r /sys/module/pathmask/parameters/app_hide_resolved ] || return 1
+		[ "$(cat /sys/module/pathmask/parameters/app_hide_resolved 2>/dev/null)" = "1" ] || return 1
+		# Hiding still works without the notifier, but a root-directed rmmod
+		# then cannot clear the inode rule automatically.  Never present that
+		# degraded state as the fully confirmed configuration.
+		if [ ! -r /sys/module/pathmask/parameters/app_hide_notifier ] ||
+		   [ "$(cat /sys/module/pathmask/parameters/app_hide_notifier 2>/dev/null)" != "1" ]; then
+			CLOCKGUARD_HIDE_DEGRADED=1
+			log_w "ClockGuard sysfs hide is active, but direct-rmmod auto-cleanup is unavailable"
+		fi
+	fi
+	return 0
+}
+
+clockguard_action_mode() {
+	_cg_action="$(head -n 1 "$CLOCK_GUARD_ACTION_MODE_CONFIG" 2>/dev/null | tr -d '\r ')"
+	case "$_cg_action" in
+		block) printf 'block\n' ;;
+		*) printf 'freeze\n' ;;
+	esac
+}
+
+clockguard_deny_mode() {
+	_cg_mode="$(head -n 1 "$CLOCK_GUARD_DENY_MODE_CONFIG" 2>/dev/null | tr -d '\r ')"
+	case "$_cg_mode" in
+		eperm) printf 'eperm\n' ;;
+		*) printf 'einval\n' ;;
+	esac
+}
+
+clockguard_target_comms() {
+	if [ ! -f "$CLOCK_GUARD_TARGET_COMMS_CONFIG" ]; then
+		printf 'keymint,soterta-svc,zn-*,rezygisk*,zygisk*,ksud,magisk*,apd,sui,daemon,busybox\n'
+		return 0
+	fi
+	awk '
+		{ sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+		$0 == "" || /^#/ { next }
+		{ out = (out == "" ? $0 : out "," $0) }
+		END { print out }
+	' "$CLOCK_GUARD_TARGET_COMMS_CONFIG" 2>/dev/null
+}
+
+read_symres_mode() {
+	SYMRES=auto
+	if [ -f "$SYMRES_CONFIG" ]; then
+		SYMRES="$(head -n 1 "$SYMRES_CONFIG" | tr -d '\r ')"
+	fi
+	case "$SYMRES" in
+		auto|kallrecon|probe) ;;
+		*)
+			log_i "unsupported symres=$SYMRES, fallback to auto"
+			SYMRES=auto
+			;;
+	esac
+}
+
+load_clockguard() {
+	_cg_action="$(clockguard_action_mode)"
+	_cg_mode="$(clockguard_deny_mode)"
+	_cg_comms="$(clockguard_target_comms)"
+	read_symres_mode
+	_cg_symres="$SYMRES"
+	if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+		if [ -w /sys/module/clockguard/parameters/action_mode ]; then
+			printf '%s\n' "$_cg_action" > /sys/module/clockguard/parameters/action_mode 2>/dev/null || return 1
+		fi
+		if [ -w /sys/module/clockguard/parameters/deny_mode ]; then
+			printf '%s\n' "$_cg_mode" > /sys/module/clockguard/parameters/deny_mode 2>/dev/null || return 1
+		fi
+		if [ -w /sys/module/clockguard/parameters/target_comms ]; then
+			printf '%s\n' "$_cg_comms" > /sys/module/clockguard/parameters/target_comms 2>/dev/null || return 1
+		fi
+		if [ -w /sys/module/clockguard/parameters/block_cross_proc ]; then
+			printf '1\n' > /sys/module/clockguard/parameters/block_cross_proc 2>/dev/null || true
+		fi
+		return 0
+	fi
+	[ -f "$CLOCK_GUARD_KO_PATH" ] || return 1
+	insmod "$CLOCK_GUARD_KO_PATH" action_mode="$_cg_action" deny_mode="$_cg_mode" target_comms="$_cg_comms" symres="$_cg_symres" || return 1
+	grep -q '^clockguard ' /proc/modules 2>/dev/null || return 1
+	log_i "loaded $CLOCK_GUARD_KO_PATH action_mode=$_cg_action deny_mode=$_cg_mode symres=$_cg_symres"
+	return 0
+}
+
+# Load pathmask through the normal boot/reload route when ClockGuard is
+# enabled while no pathmask instance exists.  This is only for the empty/no-
+# pathmask case; ordinary hot toggles use the runtime parameter below and do
+# not tear down probes or reset their statistics.
+reload_pathmask_for_clockguard() {
+	(
+		unset PATHMASK_RULE_MODE_REQUEST PATHMASK_PROFILE_REQUEST
+		unset PATHMASK_APP_PROFILES_STAGE PATHMASK_TARGET_PATHS_STAGE
+		unset PATHMASK_SCENE_WATCH_RELOAD
+		PATHMASK_REQUIRE_RELOAD_RECEIPT=1 PATHMASK_RESET_FAIL_GUARD=1 \
+		PATHMASK_IGNORE_FAIL_GUARD=1 PATHMASK_CLOCKGUARD_SYNC=1 \
+		PATHMASK_INITIAL_DELAY_SECONDS=0 PATHMASK_WAIT_SECONDS=5 \
+		sh "$MODDIR/service.sh"
+	)
+}
+
+apply_clockguard() {
+	if clockguard_enabled; then
+		if ! load_clockguard; then
+			printf 'clockguard did not load\n' >&2
+			return 1
+		fi
+		if clockguard_hide_sysfs_enabled; then
+			if ! grep -q '^pathmask ' /proc/modules 2>/dev/null; then
+				if [ -f "$BOOT_STATE_PATH" ] &&
+				   grep -q '^state=paused$' "$BOOT_STATE_PATH" 2>/dev/null; then
+					log_w "PathMask is paused; deferring ClockGuard sysfs hide until resume"
+					printf 'PATHMASK_CLOCKGUARD_OK enabled %s %s\n' "$(clockguard_action_mode)" "$(clockguard_deny_mode)"
+					printf 'PATHMASK_CLOCKGUARD_HIDE_PAUSED pathmask-paused\n'
+					return 0
+				fi
+				_cg_reload_output="$(reload_pathmask_for_clockguard 2>&1)"
+				_cg_reload_rc=$?
+				[ -z "$_cg_reload_output" ] || printf '%s\n' "$_cg_reload_output"
+				[ "$_cg_reload_rc" -eq 0 ] || return 1
+			fi
+			if ! pathmask_app_hide_write "$(clockguard_hide_paths)"; then
+				printf 'clockguard loaded but app sysfs hide was not confirmed\n' >&2
+				return 1
+			fi
+		else
+			pathmask_app_hide_write "" || return 1
+		fi
+		printf 'PATHMASK_CLOCKGUARD_OK enabled %s %s\n' "$(clockguard_action_mode)" "$(clockguard_deny_mode)"
+		if [ "$CLOCKGUARD_HIDE_DEGRADED" = "1" ]; then
+			printf 'PATHMASK_CLOCKGUARD_HIDE_DEGRADED direct-rmmod-auto-cleanup-unavailable\n'
+		fi
+	else
+		# Clear the inode/path rule before the sysfs object disappears.  If
+		# clearing fails, keep ClockGuard loaded rather than leaving a stale
+		# rule that could match a future inode reuse.
+		if ! pathmask_app_hide_write ""; then
+			printf 'could not clear clockguard app sysfs hide; keeping it loaded\n' >&2
+			return 1
+		fi
+		if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+			if ! rmmod clockguard; then
+				if clockguard_hide_sysfs_enabled; then
+					pathmask_app_hide_write "$(clockguard_hide_paths)" 2>/dev/null || true
+				fi
+				return 1
+			fi
+		fi
+		if grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+			printf 'clockguard is still loaded\n' >&2
+			return 1
+		fi
+		printf 'PATHMASK_CLOCKGUARD_OK disabled\n'
+	fi
+}
+
 if [ "${1:-}" = "--check-app-profiles" ]; then
-	if [ "$#" -eq 2 ] && profile_compile "$2" 1; then
+	if { [ "$#" -eq 2 ] && profile_compile "$2" 1; } ||
+	   { [ "$#" -eq 3 ] && [ "$2" = "--no-path-check" ] && profile_compile "$3" 0; }; then
+		# Recoverable lines are ignored at boot too; let the caller show them.
+		if [ -s "${APP_PROFILE_WARNINGS:-}" ]; then
+			sed 's/^/app profiles: ignored /' "$APP_PROFILE_WARNINGS"
+		fi
 		exit 0
 	fi
 	printf 'app profiles: %s\n' "${APP_PROFILE_ERROR:-invalid arguments}" >&2
 	exit 1
 fi
 
+# Wait until at least one literal path in the legacy target_path.conf exists
+# (or the shared deadline expires) before running the one-time v2.8.x upgrade
+# migration. Returns immediately if no literal path is configured or at least
+# one already exists, avoiding burning the full wait budget on missing defaults.
+wait_for_any_legacy_literal_target() {
+	END="$1"
+	[ -f "$CONFIG_PATH" ] || return 0
+	LEGACY_LITERALS=$(LC_ALL=C awk '
+		{ sub(/\r$/, "") }
+		/^[ \t]*$/ || /^#/ { next }
+		{
+			line = $0
+			sub(/^any:[^:]*:/, "", line)
+			parent = 0
+			if (line ~ /^dir:/) { parent = 1; line = substr(line, 5) }
+			if (line ~ /[*?[]/) next
+			if (parent) { sub(/\/[^\/]*$/, "", line); if (line == "") line = "/" }
+			if (line !~ /^\// || line ~ /^\/+$/ || line ~ /[,;[:cntrl:]]/ || line ~ / $/ || length(line) > 255) next
+			if (!seen[line]++) print line
+		}
+	' "$CONFIG_PATH")
+	[ -n "$LEGACY_LITERALS" ] || return 0
+
+	while :; do
+		OLD_IFS="$IFS"
+		IFS="
+"
+		for LEG_PATH in $LEGACY_LITERALS; do
+			IFS="$OLD_IFS"
+			if [ -e "$LEG_PATH" ]; then
+				return 0
+			fi
+			IFS="
+"
+		done
+		IFS="$OLD_IFS"
+		NOW="$(date +%s 2>/dev/null || echo 0)"
+		[ "$NOW" -ge "$END" ] && break
+		sleep 1
+	done
+	return 0
+}
+
+# Copy a legacy config file into its mode-specific destination if missing,
+# otherwise initialize an empty / default file with mode 0600.
+copy_legacy_or_init() {
+	DEST="$1"
+	SRC="$2"
+	DEFAULT_BODY="$3"
+	[ -e "$DEST" ] && return 0
+	if [ -n "$SRC" ] && [ -f "$SRC" ] && [ ! -L "$SRC" ]; then
+		cp "$SRC" "$DEST.tmp" && chmod 0600 "$DEST.tmp" && mv -f "$DEST.tmp" "$DEST"
+		return
+	fi
+	if [ -n "$DEFAULT_BODY" ]; then
+		printf '%s\n' "$DEFAULT_BODY" > "$DEST.tmp" && chmod 0600 "$DEST.tmp" && mv -f "$DEST.tmp" "$DEST"
+	else
+		: > "$DEST.tmp" && chmod 0600 "$DEST.tmp" && mv -f "$DEST.tmp" "$DEST"
+	fi
+}
+
+# One-time upgrade migration from v2.8.x (no rule_mode.conf) to decoupled V2 modes:
+# - global: copy legacy target_path/hide_dirents into global_*, leave allow_* and app_profiles untouched.
+# - allow: copy legacy target_path/hide_dirents into allow_*, keep allow_*.conf, leave global_* and app_profiles untouched.
+# - deny: expand literal target_path.conf entries into per-app app_profiles.conf for every
+#   resolvable app in deny_packages.conf / deny_uids.conf, write a report for WebUI, and
+#   record rule_mode.conf=deny. Legacy files are kept on disk as read-only backup.
+auto_migrate_v2_on_boot() {
+	END="$1"
+	NO_WRITE_MODE="${2:-0}"
+	LEGACY_SCOPE="deny"
+	if [ -f "$SCOPE_MODE_CONFIG" ]; then
+		LEGACY_SCOPE="$(head -n 1 "$SCOPE_MODE_CONFIG" | tr -d '\r ')"
+	fi
+	case "$LEGACY_SCOPE" in
+		global)
+			copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "$CONFIG_PATH" "" || return 1
+			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
+			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || return 1
+			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || return 1
+			if [ "$NO_WRITE_MODE" != "1" ]; then
+				printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
+					chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+					mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+				RULE_MODE="global"
+			fi
+			log_i "upgraded legacy scope_mode=global to decoupled global_* configs"
+			return 0
+			;;
+		allow)
+			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "$CONFIG_PATH" "" || return 1
+			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
+			copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "" "" || return 1
+			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "" "1" || return 1
+			if [ "$NO_WRITE_MODE" != "1" ]; then
+				printf 'allow\n' > "$RULE_MODE_CONFIG.tmp" &&
+					chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+					mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+				RULE_MODE="allow"
+			fi
+			log_i "upgraded legacy scope_mode=allow to decoupled allow_* configs"
+			return 0
+			;;
+		deny|'')
+			LEGACY_SCOPE="deny"
+			;;
+		*)
+			# Mirror v2.8.x fallback for unsupported scope_mode values.
+			copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "$CONFIG_PATH" "" || return 1
+			copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "$HIDE_DIRENTS_CONFIG" "1" || return 1
+			copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || return 1
+			copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || return 1
+			if [ "$NO_WRITE_MODE" != "1" ]; then
+				printf 'global\n' > "$RULE_MODE_CONFIG.tmp" &&
+					chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+					mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG" || return 1
+				RULE_MODE="global"
+			fi
+			log_i "upgraded unsupported legacy scope_mode=$LEGACY_SCOPE to rule_mode=global"
+			return 0
+			;;
+	esac
+
+	write_boot_state "waiting-packages" "v2 upgrade migration" "$END"
+	PM_READY=0
+	while :; do
+		if pm_inventory_for_user 0 | grep -q 'package:'; then
+			PM_READY=1
+			break
+		fi
+		NOW="$(date +%s 2>/dev/null || echo 0)"
+		[ "$NOW" -ge "$END" ] && break
+		sleep 1
+	done
+	if [ "$PM_READY" != "1" ]; then
+		log_e "v2 upgrade migration deferred: package manager unavailable before deadline"
+		write_boot_state "failed-upgrade-migration" "package manager unavailable" ""
+		return 1
+	fi
+
+	wait_for_any_legacy_literal_target "$END"
+
+	MIG_WORK=$(mktemp -d "$PERSIST_DIR/.v2-migrate.XXXXXX") || {
+		log_e "v2 upgrade migration failed: cannot create workspace"
+		write_boot_state "failed-upgrade-migration" "cannot create migration workspace" ""
+		return 1
+	}
+	MIG_OK=0
+	if pm_migrate_legacy_deny "$APP_PROFILES_CONFIG" "$CONFIG_PATH" "$DENY_PACKAGES_CONFIG" \
+		"$DENY_UIDS_CONFIG" "$HIDE_DIRENTS_CONFIG" "$MIG_WORK" > "$MIG_WORK/report" &&
+		pm_parse_app_profiles "$MIG_WORK/candidate" > /dev/null &&
+		chmod 0600 "$MIG_WORK/candidate" &&
+		mv -f "$MIG_WORK/candidate" "$APP_PROFILES_CONFIG"; then
+		if grep -Eq '^PATHMASK_MIGRATION (app-|skip-|uid-app|shared-uid|path )' "$MIG_WORK/report"; then
+			chmod 0600 "$MIG_WORK/report" 2>/dev/null || true
+			mv -f "$MIG_WORK/report" "$MIGRATION_REPORT_PATH" || true
+		fi
+		copy_legacy_or_init "$GLOBAL_CONFIG_PATH" "" "" || true
+		copy_legacy_or_init "$GLOBAL_HIDE_DIRENTS_CONFIG" "" "1" || true
+		copy_legacy_or_init "$ALLOW_CONFIG_PATH" "" "" || true
+		copy_legacy_or_init "$ALLOW_HIDE_DIRENTS_CONFIG" "" "1" || true
+		if [ "$NO_WRITE_MODE" = "1" ]; then
+			MIG_OK=1
+		elif printf 'deny\n' > "$RULE_MODE_CONFIG.tmp" && chmod 0600 "$RULE_MODE_CONFIG.tmp" &&
+			mv -f "$RULE_MODE_CONFIG.tmp" "$RULE_MODE_CONFIG"; then
+			MIG_OK=1
+		fi
+	fi
+	rm -rf "$MIG_WORK" 2>/dev/null || true
+	if [ "$MIG_OK" != "1" ]; then
+		log_e "v2 upgrade migration failed: ${APP_PROFILE_ERROR:-unexpected error}"
+		write_boot_state "failed-upgrade-migration" "${APP_PROFILE_ERROR:-migration failed}" ""
+		return 1
+	fi
+	if [ "$NO_WRITE_MODE" != "1" ]; then
+		RULE_MODE="deny"
+	fi
+	log_i "auto-migrated legacy v2.8.x blacklist to app_profiles.conf (rule_mode=deny)"
+	return 0
+}
+
 init_persistent_config
 
 if [ "${1:-}" = "--apply-procguard" ]; then
 	[ "$#" -eq 1 ] || exit 2
 	apply_procguard
+	exit "$?"
+fi
+
+if [ "${1:-}" = "--apply-clockguard" ]; then
+	[ "$#" -eq 1 ] || exit 2
+	apply_clockguard
 	exit "$?"
 fi
 
@@ -1352,19 +1900,21 @@ if [ "${PATHMASK_SCENE_WATCH_RELOAD:-0}" != "1" ]; then
 	rm -f "$SCENE_WATCH_STOP_PATH" 2>/dev/null || true
 fi
 # A boot run (no WebUI request, not the watcher) cannot overlap a reload
-# transaction, so any reload lock here survived a reboot. Its recorded pid
-# may now belong to an unrelated process, so drop it unconditionally.
+# transaction, so any reload lock or staging dir here survived a reboot or
+# crashed run. Its recorded pid may now belong to an unrelated process, so drop
+# them unconditionally.
 if [ "${PATHMASK_SCENE_WATCH_RELOAD:-0}" != "1" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] &&
-   [ -z "$RULE_MODE_REQUEST$PROFILE_REQUEST" ] && [ -d "$RELOAD_LOCK_DIR" ] && [ ! -L "$RELOAD_LOCK_DIR" ]; then
-	rm -f "$RELOAD_LOCK_DIR/pid" 2>/dev/null || true
-	rmdir "$RELOAD_LOCK_DIR" 2>/dev/null || true
+   [ -z "$RULE_MODE_REQUEST$PROFILE_REQUEST" ]; then
+	if [ -d "$RELOAD_LOCK_DIR" ] && [ ! -L "$RELOAD_LOCK_DIR" ]; then
+		rm -f "$RELOAD_LOCK_DIR/pid" 2>/dev/null || true
+		rmdir "$RELOAD_LOCK_DIR" 2>/dev/null || true
+	fi
+	for STALE_WORK in "$PERSIST_DIR"/.profile-build.* "$PERSIST_DIR"/.profile-write.*; do
+		[ -d "$STALE_WORK" ] && [ ! -L "$STALE_WORK" ] || continue
+		rm -rf "$STALE_WORK" 2>/dev/null || true
+	done
 fi
 write_boot_state "init" "" ""
-
-# Companion settings are independent of whether PathMask has any paths.
-if procguard_enabled && ! load_procguard; then
-	log_e "failed to load $PROC_GUARD_KO_PATH (continuing anyway)"
-fi
 
 if [ -n "${PATHMASK_LOAD_FAIL_LIMIT:-}" ]; then
 	LOAD_FAIL_LIMIT="$PATHMASK_LOAD_FAIL_LIMIT"
@@ -1381,13 +1931,75 @@ if [ "${PATHMASK_RESET_FAIL_GUARD:-0}" = "1" ]; then
 	log_i "reset load failure guard"
 fi
 
+# The fail guard must be evaluated before any companion insmod: companions
+# share the boot-critical path, so a tripped guard has to keep clockguard and
+# procguard out as well, not just pathmask.
 if should_skip_after_load_failures; then
 	write_boot_state "skipped-fail-guard" "consecutive insmod failures" ""
 	exit 0
 fi
 
-# With no explicit selection, upgrades retain their existing behavior.
+# Companion settings are independent of whether PathMask has any paths.
+# Their insmod failures feed the same fail guard so a companion that fails
+# on every boot eventually stops being loaded instead of being retried
+# forever.
+if procguard_enabled && ! load_procguard; then
+	log_e "failed to load $PROC_GUARD_KO_PATH (continuing anyway)"
+	record_load_failure "load failed: $PROC_GUARD_KO_PATH"
+fi
+
+CLOCKGUARD_HIDE_ACTIVE=0
+if clockguard_enabled; then
+	if ! load_clockguard; then
+		log_e "failed to load $CLOCK_GUARD_KO_PATH (continuing anyway)"
+		record_load_failure "load failed: $CLOCK_GUARD_KO_PATH"
+	elif clockguard_hide_sysfs_enabled && grep -q '^clockguard ' /proc/modules 2>/dev/null; then
+		CLOCKGUARD_HIDE_ACTIVE=1
+	fi
+fi
+APP_HIDE_PATH=""
+if [ "$CLOCKGUARD_HIDE_ACTIVE" = "1" ]; then
+	APP_HIDE_PATH="$(clockguard_hide_paths)"
+fi
+
+# Read wait_seconds and perform the boot settle delay before any one-time
+# upgrade migration so package services and boot-created paths have time to come up.
+if [ -f "$WAIT_SECONDS_CONFIG" ]; then
+	WAIT_SECONDS="$(head -n 1 "$WAIT_SECONDS_CONFIG" | tr -d '\r ')"
+fi
+if [ -n "${PATHMASK_WAIT_SECONDS:-}" ]; then
+	WAIT_SECONDS="$PATHMASK_WAIT_SECONDS"
+fi
+case "$WAIT_SECONDS" in
+	''|*[!0-9]*)
+		WAIT_SECONDS=60
+		;;
+esac
+
+if [ ! -f "$KO_PATH" ]; then
+	log_e "missing module: $KO_PATH"
+	record_load_failure "missing module: $KO_PATH"
+	write_boot_state "failed-missing-ko" "$KO_PATH" ""
+	exit 1
+fi
+
+# A normal boot keeps the conservative 10-second settle delay. WebUI and the
+# detached Scene late watcher run after Android is already up, so they override
+# this to zero instead of paying the same boot-only delay on every reload.
+INITIAL_DELAY_SECONDS="${PATHMASK_INITIAL_DELAY_SECONDS:-10}"
+case "$INITIAL_DELAY_SECONDS" in
+	''|*[!0-9]*) INITIAL_DELAY_SECONDS=10 ;;
+esac
+if [ "$INITIAL_DELAY_SECONDS" -gt 0 ]; then
+	sleep "$INITIAL_DELAY_SECONDS"
+fi
+
+WAIT_DEADLINE=$(( $(date +%s 2>/dev/null || echo 0) + WAIT_SECONDS ))
+
 if [ -n "$RULE_MODE_REQUEST" ]; then
+	if [ ! -e "$RULE_MODE_CONFIG" ] && [ ! -L "$RULE_MODE_CONFIG" ] && [ "$IS_FRESH_INSTALL" != "1" ]; then
+		auto_migrate_v2_on_boot "$WAIT_DEADLINE" 1 || exit 1
+	fi
 	RULE_MODE="$RULE_MODE_REQUEST"
 elif [ -e "$RULE_MODE_CONFIG" ] || [ -L "$RULE_MODE_CONFIG" ]; then
 	if [ ! -f "$RULE_MODE_CONFIG" ] || [ -L "$RULE_MODE_CONFIG" ] ||
@@ -1395,9 +2007,12 @@ elif [ -e "$RULE_MODE_CONFIG" ] || [ -L "$RULE_MODE_CONFIG" ]; then
 		write_boot_state "failed-rule-mode" "cannot read selected rule mode" ""
 		exit 1
 	fi
+else
+	# Upgrade from v2.8.x without rule_mode.conf: automatically migrate once.
+	auto_migrate_v2_on_boot "$WAIT_DEADLINE" || exit 1
 fi
 case "$RULE_MODE" in
-	''|global|deny|allow) ;;
+	global|deny|allow) ;;
 	*) RULE_MODE=""; write_boot_state "failed-rule-mode" "invalid rule mode" ""; exit 1 ;;
 esac
 if [ -n "$PROFILE_REQUEST" ] && { [ "$RULE_MODE" = global ] || [ "$RULE_MODE" = allow ]; }; then
@@ -1424,7 +2039,20 @@ else
 	write_scene_debugfs_state "disabled" "0" ""
 fi
 
-if [ "$RULE_MODE" != deny ] && [ -f "$CONFIG_PATH" ]; then
+# Each rule mode owns its own independent path and hide_dirents files.
+TARGET_SOURCE=""
+HIDE_SOURCE=""
+case "$RULE_MODE" in
+	global)
+		TARGET_SOURCE="$GLOBAL_CONFIG_PATH"
+		HIDE_SOURCE="$GLOBAL_HIDE_DIRENTS_CONFIG"
+		;;
+	allow)
+		TARGET_SOURCE="$ALLOW_CONFIG_PATH"
+		HIDE_SOURCE="$ALLOW_HIDE_DIRENTS_CONFIG"
+		;;
+esac
+if [ -n "$TARGET_SOURCE" ] && [ -f "$TARGET_SOURCE" ]; then
 	while IFS= read -r CONFIG_LINE || [ -n "$CONFIG_LINE" ]; do
 		CONFIG_LINE="$(printf '%s' "$CONFIG_LINE" | tr -d '\r')"
 		case "$CONFIG_LINE" in
@@ -1433,26 +2061,17 @@ if [ "$RULE_MODE" != deny ] && [ -f "$CONFIG_PATH" ]; then
 				;;
 		esac
 		add_target_raw_line "$CONFIG_LINE"
-	done < "$CONFIG_PATH"
+	done < "$TARGET_SOURCE"
 	# Initial expansion. wait_for_targets() will rebuild on every loop
 	# iteration so glob lines stay current.
 	rebuild_target_paths
 fi
 
-if [ -f "$HIDE_DIRENTS_CONFIG" ]; then
-	HIDE_DIRENTS="$(head -n 1 "$HIDE_DIRENTS_CONFIG" | tr -d '\r')"
+if [ -n "$HIDE_SOURCE" ] && [ -f "$HIDE_SOURCE" ]; then
+	HIDE_DIRENTS="$(head -n 1 "$HIDE_SOURCE" | tr -d '\r')"
 fi
 
-if [ -f "$SCOPE_MODE_CONFIG" ]; then
-	SCOPE_MODE="$(head -n 1 "$SCOPE_MODE_CONFIG" | tr -d '\r ')"
-fi
-if [ -n "$RULE_MODE" ]; then
-	SCOPE_MODE="$RULE_MODE"
-fi
-
-if [ -f "$WAIT_SECONDS_CONFIG" ]; then
-	WAIT_SECONDS="$(head -n 1 "$WAIT_SECONDS_CONFIG" | tr -d '\r ')"
-fi
+SCOPE_MODE="$RULE_MODE"
 
 if [ -f "$ENABLE_SYSCALL_HOOKS_CONFIG" ]; then
 	ENABLE_SYSCALL_HOOKS="$(head -n 1 "$ENABLE_SYSCALL_HOOKS_CONFIG" | tr -d '\r ')"
@@ -1493,25 +2112,6 @@ if [ -f "$SYSCALL_HOOKS_CONFIG" ]; then
 	done < "$SYSCALL_HOOKS_CONFIG"
 fi
 
-if [ -n "${PATHMASK_WAIT_SECONDS:-}" ]; then
-	WAIT_SECONDS="$PATHMASK_WAIT_SECONDS"
-fi
-
-case "$WAIT_SECONDS" in
-	''|*[!0-9]*)
-		WAIT_SECONDS=60
-		;;
-esac
-
-case "$SCOPE_MODE" in
-	deny|allow|global)
-		;;
-	*)
-		log_i "unsupported scope_mode=$SCOPE_MODE, fallback to global"
-		SCOPE_MODE=global
-		;;
-esac
-
 case "$HIDE_DIRENTS" in
 	0|false|False|no|No)
 		HIDE_DIRENTS=0
@@ -1546,24 +2146,6 @@ elif [ -z "$SYSCALL_HOOKS" ]; then
 	SYSCALL_HOOKS="all"
 fi
 
-if [ ! -f "$KO_PATH" ]; then
-	log_e "missing module: $KO_PATH"
-	record_load_failure "missing module: $KO_PATH"
-	write_boot_state "failed-missing-ko" "$KO_PATH" ""
-	exit 1
-fi
-
-# A normal boot keeps the conservative 10-second settle delay. WebUI and the
-# detached Scene late watcher run after Android is already up, so they override
-# this to zero instead of paying the same boot-only delay on every reload.
-INITIAL_DELAY_SECONDS="${PATHMASK_INITIAL_DELAY_SECONDS:-10}"
-case "$INITIAL_DELAY_SECONDS" in
-	''|*[!0-9]*) INITIAL_DELAY_SECONDS=10 ;;
-esac
-if [ "$INITIAL_DELAY_SECONDS" -gt 0 ]; then
-	sleep "$INITIAL_DELAY_SECONDS"
-fi
-
 PROFILE_SOURCE="$APP_PROFILES_CONFIG"
 if [ -n "$PROFILE_REQUEST" ]; then
 	case "$PROFILE_REQUEST" in
@@ -1576,55 +2158,117 @@ if [ -n "$PROFILE_REQUEST" ]; then
 	esac
 fi
 # Shared-path modes never read the dormant app profile file.
-if [ -z "$RULE_MODE" ] || [ "$RULE_MODE" = deny ]; then
-	if ! profile_compile "$PROFILE_SOURCE" 0; then
-		PROFILE_FAILURE="$APP_PROFILE_ERROR"
-		profile_fail
-		if [ -n "$PROFILE_REQUEST" ] || [ -n "$RULE_MODE_REQUEST" ]; then
-			exit 1
+if [ "$RULE_MODE" = deny ]; then
+	WAIT_FOR_PROFILE_TARGETS=0
+	if [ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] && [ -f "$PROFILE_SOURCE" ]; then
+		if grep -q '^app ' "$PROFILE_SOURCE" 2>/dev/null; then
+			PM_WAITED=0
+			while :; do
+				pm_inventory_for_user 0 | grep -q 'package:' && break
+				NOW="$(date +%s 2>/dev/null || echo 0)"
+				[ "$NOW" -ge "$WAIT_DEADLINE" ] && break
+				if [ "$PM_WAITED" = 0 ]; then
+					write_boot_state "waiting-packages" "" "$WAIT_DEADLINE"
+					PM_WAITED=1
+				fi
+				sleep 1
+			done
 		fi
-	elif [ "$APP_PROFILE_COUNT" -gt 0 ]; then
-		PROFILE_MODE=1
+		if [ -n "$(pm_parse_app_profiles "$PROFILE_SOURCE" 2>/dev/null || true)" ]; then
+			WAIT_FOR_PROFILE_TARGETS=1
+		fi
 	fi
+	PROFILE_WAITED=0
+	while :; do
+		if ! profile_compile "$PROFILE_SOURCE" 2; then
+			PROFILE_FAILURE="$APP_PROFILE_ERROR"
+			profile_fail
+			if [ -n "$PROFILE_REQUEST" ] || [ -n "$RULE_MODE_REQUEST" ]; then
+				exit 1
+			fi
+			break
+		fi
+		if [ "$APP_PROFILE_COUNT" -gt 0 ] && [ "${APP_PROFILE_MISSING_COUNT:-0}" -eq 0 ]; then
+			PROFILE_MODE=1
+			break
+		fi
+		if [ "$WAIT_FOR_PROFILE_TARGETS" != 1 ]; then
+			[ "$APP_PROFILE_COUNT" -gt 0 ] && PROFILE_MODE=1
+			break
+		fi
+		NOW="$(date +%s 2>/dev/null || echo 0)"
+		if [ "$NOW" -ge "$WAIT_DEADLINE" ]; then
+			# Storage mounts (e.g. FBE unlock -> /storage/emulated/0 FUSE) can
+			# finish mid-pass so earlier entries missed while later ones hit.
+			# Recompile once more before accepting a partial rule set at timeout.
+			if [ "$APP_PROFILE_COUNT" -gt 0 ] && [ "${APP_PROFILE_MISSING_COUNT:-0}" -gt 0 ]; then
+				if ! profile_compile "$PROFILE_SOURCE" 2; then
+					PROFILE_FAILURE="$APP_PROFILE_ERROR"
+					profile_fail
+					break
+				fi
+			fi
+			[ "$APP_PROFILE_COUNT" -gt 0 ] && PROFILE_MODE=1
+			break
+		fi
+		if [ "$PROFILE_WAITED" = 0 ]; then
+			write_boot_state "waiting-targets" "" "$WAIT_DEADLINE"
+			PROFILE_WAITED=1
+		fi
+		sleep 1
+	done
+	[ -n "$PROFILE_FAILURE" ] || profile_report_ignored
 fi
 
-if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_MODE" = "0" ]; then
+if [ -z "$TARGET_RAW_LINES" ] && [ "$AUTO_SCENE_DEBUGFS" = "0" ] && [ "$PROFILE_MODE" = "0" ] && [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
+	if [ "$RULE_MODE" = deny ] && [ "${WAIT_FOR_PROFILE_TARGETS:-0}" = 1 ] && [ "${APP_PROFILE_MISSING_COUNT:-0}" -gt 0 ]; then
+		profile_report_missing
+		skip_without_targets "skipped-targets-missing" "configured per-app paths did not appear before timeout"
+	fi
 	skip_without_targets "skipped-empty-targets" "no path configured"
 fi
 
-WAIT_DEADLINE=$(( $(date +%s 2>/dev/null || echo 0) + WAIT_SECONDS ))
-
 if [ "$RULE_MODE" != deny ] && ! wait_for_targets "$WAIT_DEADLINE"; then
-	if [ "$PROFILE_MODE" = "0" ]; then
+	if [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
 		log_i "no configured targets exist, skip loading"
 		start_scene_debugfs_watcher "0"
 		skip_without_targets "skipped-targets-missing" "$TARGET_PATHS"
+	else
+		log_i "no user targets exist; loading only the ClockGuard app-hide target"
 	fi
-	log_i "no legacy targets; continuing for per-app rules only"
 fi
 
 if [ "$RULE_MODE" = deny ]; then
-	# Only per-app profiles participate in the selected blacklist.
+	# Only per-app profiles participate in blacklist mode.
 	DENY_UIDS=""
-elif [ "$SCOPE_MODE" = "deny" ] || [ "$SCOPE_MODE" = "allow" ]; then
+elif [ "$SCOPE_MODE" = "allow" ]; then
 	wait_for_scope_packages "$WAIT_DEADLINE"
-	if ! pm_legacy_scope_resolved "$SCOPE_MODE" "$DENY_UIDS"; then
-		log_i "legacy $SCOPE_MODE has no resolved UIDs; legacy paths disabled"
-		if [ "$PROFILE_MODE" = "0" ]; then
-			skip_without_targets "skipped-no-uids" "$SCOPE_MODE mode without resolved UIDs"
-		fi
+	if ! pm_legacy_scope_resolved "$SCOPE_MODE" "$DENY_UIDS" && [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
+		log_i "$SCOPE_MODE has no resolved UIDs; skip loading"
+		skip_without_targets "skipped-no-uids" "$SCOPE_MODE mode without resolved UIDs"
 	fi
-elif [ -z "$RULE_MODE" ]; then
-	read_deny_uid_config
-	read_deny_package_config 0
 fi
 
 if grep -q '^pathmask ' /proc/modules 2>/dev/null; then
 	reset_load_failure_guard
 	log_i "pathmask is already loaded"
+	if ! pathmask_app_hide_write "$APP_HIDE_PATH"; then
+		log_e "could not synchronize ClockGuard app sysfs hide"
+		write_boot_state "failed-clockguard-hide" "$APP_HIDE_PATH" ""
+		exit 1
+	fi
 	write_boot_state "already-loaded" "" ""
-	[ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] || exit 1
-	exit 0
+	# Only the dedicated recursive ClockGuard sync may treat an already
+	# loaded instance as success.  Ordinary reloads retain the old failure
+	# semantics: a concurrent instance must not make changed path/profile
+	# configuration look as though this request applied it.
+	if [ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] &&
+	   [ "${PATHMASK_CLOCKGUARD_SYNC:-0}" = "1" ]; then
+		reload_ack active
+		exit 0
+	fi
+	[ -z "$PROFILE_REQUEST$RULE_MODE_REQUEST" ] && [ "$REQUIRE_RELOAD_RECEIPT" != 1 ] && exit 0
+	exit 1
 fi
 
 if grep -q '^nohello ' /proc/modules 2>/dev/null; then
@@ -1643,7 +2287,7 @@ rebuild_target_paths
 # an unresolved legacy scope when a per-app-only installation can load.
 if ! pm_legacy_scope_resolved "$SCOPE_MODE" "$DENY_UIDS" || ! any_target_exists; then
 	TARGET_PATHS=""
-	if [ "$PROFILE_MODE" = "0" ]; then
+	if [ "$PROFILE_MODE" = "0" ] && [ "$CLOCKGUARD_HIDE_ACTIVE" != "1" ]; then
 		start_scene_debugfs_watcher "0"
 		skip_without_targets "skipped-targets-missing" "no usable legacy paths"
 	fi
@@ -1652,9 +2296,11 @@ if [ "$AUTO_SCENE_DEBUGFS" = "1" ] && [ "$SCENE_DEBUGFS_COUNT" -gt 0 ]; then
 	write_scene_debugfs_state "found" "0" "discovered $SCENE_DEBUGFS_COUNT matching mount(s) before insmod"
 fi
 
-if insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" scope_mode="$SCOPE_MODE" deny_uids="$DENY_UIDS" enable_syscall_hooks="$ENABLE_SYSCALL_HOOKS" syscall_hooks="$SYSCALL_HOOKS" write_op_policy="$WRITE_OP_POLICY" profile_mode="$PROFILE_MODE"; then
+read_symres_mode
+INSMOD_ERR=""
+if INSMOD_ERR="$(insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" scope_mode="$SCOPE_MODE" deny_uids="$DENY_UIDS" enable_syscall_hooks="$ENABLE_SYSCALL_HOOKS" syscall_hooks="$SYSCALL_HOOKS" write_op_policy="$WRITE_OP_POLICY" profile_mode="$PROFILE_MODE" app_hide_path="$APP_HIDE_PATH" symres="$SYMRES" 2>&1)"; then
 	reset_load_failure_guard
-	log_i "loaded $KO_PATH target_paths=$TARGET_PATHS hide_dirents=$HIDE_DIRENTS scope_mode=$SCOPE_MODE deny_uids=$DENY_UIDS enable_syscall_hooks=$ENABLE_SYSCALL_HOOKS syscall_hooks=$SYSCALL_HOOKS write_op_policy=$WRITE_OP_POLICY profile_mode=$PROFILE_MODE"
+	log_i "loaded $KO_PATH target_paths=$TARGET_PATHS hide_dirents=$HIDE_DIRENTS scope_mode=$SCOPE_MODE deny_uids=$DENY_UIDS enable_syscall_hooks=$ENABLE_SYSCALL_HOOKS syscall_hooks=$SYSCALL_HOOKS write_op_policy=$WRITE_OP_POLICY profile_mode=$PROFILE_MODE app_hide_path=$APP_HIDE_PATH symres=$SYMRES"
 	if [ "$PROFILE_MODE" = "1" ] || [ -n "$PROFILE_REQUEST" ]; then
 		PROFILE_GENERATION="${PROFILE_REQUEST:-$(date +%s)$$}"
 		if ! pm_apply_app_profiles "$PROFILE_GENERATION"; then
@@ -1665,6 +2311,12 @@ if insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" s
 		profile_fail
 		exit 1
 	fi
+	if ! pathmask_app_hide_write "$APP_HIDE_PATH"; then
+		log_e "could not synchronize ClockGuard app sysfs hide"
+		write_boot_state "failed-clockguard-hide" "$APP_HIDE_PATH" ""
+		exit 1
+	fi
+	profile_boot_extra
 	write_boot_state "loaded" "$TARGET_PATHS" ""
 	profile_ack
 	rule_mode_ack
@@ -1676,8 +2328,14 @@ if insmod "$KO_PATH" target_paths="$TARGET_PATHS" hide_dirents="$HIDE_DIRENTS" s
 		write_scene_debugfs_state "disabled" "0" ""
 	fi
 else
-	log_e "failed to load $KO_PATH"
-	record_load_failure "insmod failed: $KO_PATH"
+	INSMOD_ERR="$(printf '%s' "$INSMOD_ERR" | tr '\r\n' '  ' | sed 's/^[ \t]*//;s/[ \t]*$//')"
+	if [ -n "$INSMOD_ERR" ]; then
+		log_e "failed to load $KO_PATH: $INSMOD_ERR"
+		record_load_failure "insmod failed: $KO_PATH ($INSMOD_ERR)"
+	else
+		log_e "failed to load $KO_PATH"
+		record_load_failure "insmod failed: $KO_PATH"
+	fi
 	write_boot_state "failed-insmod" "$KO_PATH" ""
 	exit 1
 fi

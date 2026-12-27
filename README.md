@@ -6,9 +6,16 @@ testing on devices you own or administer.
 
 [中文教程](README.zh-CN.md)
 
-Current release: **v2.8.3** (versionCode **59**). This release updates KallRecon
-and retries kallsyms discovery with a wider window when the offsets table is
-outside its default range, as reported on a Xiaomi 13 Pro custom 5.15 kernel.
+Current release: **v2.9.5** (versionCode **65**). This hotfix release fixes
+the v2.9.4 infinite-reboot root cause (#40): ClockGuard's `cg_sleeper` kthread
+slept in `TASK_UNINTERRUPTIBLE` (D state), which `khungtaskd` / `llkd` / OEM
+D-state watchdogs can panic on when `hung_task_panic=1`, reboot-looping the
+device 1–2 minutes after boot. It now sleeps in `TASK_IDLE`; matched
+cross-process per-thread clock reads are virtualized instead of leaking
+`-EINVAL`; PathMask registers its module notifier only when both register and
+unregister symbols resolve and uses atomic-safe raw user copies in
+`getdents_exit` / `sys_openat2_entry`; and `service.sh` evaluates the boot
+fail guard before loading companion modules.
 See [the changelog](update/changelog.md).
 
 ## ⚠️ Disclaimer
@@ -37,21 +44,11 @@ responsibility for any account or hardware consequences.
 - `tools/package_ksu.ps1` and `tools/package_ksu.sh`: packaging helpers.
 - `.github/workflows/`: CI builds for Android KMI targets and release uploads.
 
-Default hidden paths:
-
-```text
-/dev/cpuset/scene-daemon
-/dev/scene
-/system_ext/app/SoterService
-```
-
-Default deny-scope packages:
-
-```text
-com.chunqiunativecheck
-com.eltavine.duckdetector
-luna.safe.luna
-```
+Fresh installs ship with **no default hidden paths and no default target apps**
+across all modes (Blacklist, Whitelist, and Global). Configure paths and target
+apps in the KernelSU WebUI after flashing. Devices upgrading from v2.8.x keep
+their existing rules, and legacy `deny` mode rules are automatically migrated
+into per-app rules (`app_profiles.conf`) on first boot.
 
 ## Current Status
 
@@ -313,8 +310,28 @@ edits these files for you, but they can also be inspected manually:
 - `/data/adb/pathmask/procguard.conf`: isolation-protection switch. Default
   `0`. `1` loads the companion `procguard.ko` at boot; the WebUI Protection
   tab writes this file and applies the change immediately.
-- `/data/adb/pathmask/rule_mode.conf`: optional explicit selection (`global`,
-  `deny`, or `allow`). When absent, the previous rule behavior is retained.
+- `/data/adb/pathmask/rule_mode.conf`: active V2 rule mode (`global`, `deny`,
+  or `allow`). The three modes are completely decoupled:
+  - `global` uses `global_target_path.conf` and `global_hide_dirents.conf`.
+  - `allow` uses `allow_target_path.conf`, `allow_hide_dirents.conf`,
+    `allow_packages.conf`, `allow_uids.conf`, and `allow_system_uids.conf`.
+  - `deny` uses `app_profiles.conf` only (per-app paths and `filterDirectory`).
+  Fresh installs initialize directly to `deny` with empty per-mode configs.
+  Upgrades from v2.8.x (no `rule_mode.conf`) automatically migrate once on
+  first boot:
+  - Previous `global` or `allow`: copies legacy `target_path.conf` and
+    `hide_dirents.conf` into `global_*` or `allow_*` respectively and writes
+    `rule_mode.conf`, leaving the other modes empty.
+  - Previous `deny`: expands every existing literal path in `target_path.conf`
+    into enabled per-app entries in `app_profiles.conf` for each resolvable app
+    in `deny_packages.conf` / `deny_uids.conf` (inheriting `hide_dirents.conf`),
+    skips dynamic globs (such as Scene's randomized `/dev/<hash>`), missing
+    paths, uninstalled packages, and unresolved UIDs, preserves overflow apps
+    beyond the 256-path kernel cap as disabled (`enabled=0`), and saves a
+    one-time summary in `/data/adb/pathmask/v2_migration_report` shown on the
+    WebUI Home page. Legacy `deny_packages.conf` / `deny_uids.conf` remain on
+    disk as read-only backup and are no longer read.
+  Switching modes after upgrade never copies or modifies another mode's files.
 - `/data/adb/pathmask/app_profiles.conf`: per-app rules. In Blacklist mode, the
   Configuration page merges confirmed changes without overwriting other apps. It saves the
   merged configuration only after a kernel acknowledgment. Each app block contains:
@@ -326,8 +343,9 @@ edits these files for you, but they can also be inspected manually:
 
   Each `path` line belongs to the `app` line above it. Only enabled apps with
   at least one path become a rule. These rules are independent of
-  `target_path.conf` and `scope_mode.conf`: they never inherit the legacy
-  shared paths and never change them. A scoped legacy configuration without
+  `target_path.conf` and `scope_mode.conf`: at runtime they never inherit the
+  legacy shared paths and never change them (only the mode migration above
+  copies paths between the two). A scoped legacy configuration without
   resolved UIDs is not loaded alongside the per-app rules. Paths must be
   resolvable, at most 255 UTF-8 bytes long, and must not contain commas or
   semicolons. Rules are validated and committed as a whole, not partially.
